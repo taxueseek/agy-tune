@@ -1,0 +1,55 @@
+# AGY Tune Architecture
+
+## 1. First-Principles Cost Model
+
+For any Antigravity CLI (`agy`) coding session:
+
+```text
+Total Token Cost  = Turns * StaticPrefix + Sum(ToolOutputs) + CompactionPenalty
+Total Latency     = ColdStart + Sum(ModelInference + HookLatency + ToolExecution)
+```
+
+In real-world `agy` sessions, four compounding bottlenecks dominate waste:
+
+1. **Unbounded Pre-Read Spiral (`<work_efficiently>` amplification)**:
+   Built-in parallel-read reminders frequently push models into speculative whole-file reads (`read_file` with no line bounds or spans like `1-719`). This pushes context rapidly toward the backend auto-compaction ceiling (~140k–150k tokens).
+2. **Minified / Single-Line File Blowups**:
+   Line-only guards allow a 1-line, 50–500 KB minified JSON/JS/log file straight into context.
+3. **Static Prefix Compounding Tax**:
+   Every enabled plugin, duplicate skill symlink, and flattened sub-skill of a router skill is injected into every single turn's prompt prefix.
+4. **Fake-Disabled MCP Servers & Heavy Hooks**:
+   Setting `"disabled": true` in `mcp_config.json` hides tools from the model, yet `agy` may still spawn idle stdio MCP child processes per session and log termination errors on exit. Meanwhile, Python-based `PreToolUse` hooks pay interpreter cold-start overhead on every `read_file` call.
+
+## 2. MECE Component Design
+
+`agy-tune` separates concerns cleanly across four native Antigravity plugin primitives:
+
+```mermaid
+flowchart LR
+  User["User / Agent Session"] --> Rules["rules/AGENTS.md\n(Soft Prevention)"]
+  User --> Hook["hooks.json -> run-guard.sh\n(Hard PreToolUse Guard)"]
+  Hook --> Native["bin/context-guard\n(Native C99, ~7ms)"]
+  Hook -. fallback .-> Py["scripts/context_guard.py\n(Stdlib Python 3)"]
+  User --> Skill["skills/agy-tune/SKILL.md\n(Audit & Optimize Workflow)"]
+  Skill --> Doctor["scripts/doctor.py\n(MCP / Prefix / Hook / State)"]
+  Skill --> Audit["scripts/audit_context_bloat.py\n(Transcript Telemetry)"]
+```
+
+- **Soft Layer (`rules/AGENTS.md`)**: Guides the model to locate symbols with `rg -n` / `git ls-files` first and read 150–200 line slices. In A/B testing, the rule layer alone eliminates nearly all violations proactively.
+- **Hard Guard (`hooks.json` + `run-guard.sh`)**: Enforces a 250-line cap, a 32 KB `O(1)` byte cap on unbounded top-of-file reads, and `StartLine <= EndLine` validation. Binary/media extensions and parse errors always fail open (`allow`).
+- **Zero-Dependency Portability**: `hooks.json` uses the relative command `./scripts/run-guard.sh` (Antigravity sets hook `cwd` to the plugin root). Out of the box it runs on stdlib Python 3; running `./scripts/build-native.sh` compiles `context_guard.c` in ~0.2s for ~7 ms native execution.
+- **Self-Audit & Optimization (`skills/agy-tune/SKILL.md` + `doctor.py` + `audit_context_bloat.py`)**: Lets any user inspect their own Antigravity environment with data and apply safe, reversible fixes.
+
+## 3. Sanitized Benchmark Summary (macOS arm64, `agy 1.5.14`)
+
+| Metric | Before | After `agy-tune` | Delta |
+| :--- | :--- | :--- | :--- |
+| Multi-file exploration peak context (A/B same prompt) | 79.9k tokens | **44.2k tokens** | **-44.8%** |
+| Multi-file exploration new input / cache read | 82.0k / 277.0k | **44.2k / 102.8k** | **-46.1% / -62.9%** |
+| Hook latency on 50 KB minified file (20 runs) | 288.1 ms (Python) | **7.2 ms (Native C)** | **-97.5% (39.8x faster)** |
+| Hook latency on small slice p95 (20 runs) | 333.7 ms (Python) | **99.1 ms (Native C)** | **-70.3%** |
+| Idle fake-disabled MCP child processes per session | 1 per `agy` process | **0** | **-100%** |
+
+## 4. Compatibility with `rtk`
+
+`agy-tune` guards `read_file`; [`rtk`](https://github.com/rtk-ai/rtk) compresses `run_command`. They operate on disjoint tool matchers and compose cleanly with zero overlap.

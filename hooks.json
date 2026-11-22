@@ -1,0 +1,17 @@
+{
+  "agy-tune-context-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-guard.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

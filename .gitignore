@@ -1,0 +1,16 @@
+# Compiled native binaries (built locally via scripts/build-native.sh)
+bin/
+*.o
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+*.bak
+*.bak-*
