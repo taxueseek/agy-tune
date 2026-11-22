@@ -1,0 +1,55 @@
+{
+  "name": "agy-tune",
+  "version": "1.0.2",
+  "description": "Antigravity CLI (agy) performance & token optimizer: anti-context-bloat rules, ~4.5ms zero-fork native C/Python read_file guard hook, and built-in environment diagnostics.",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "ai-agent",
+    "context-bloat",
+    "token-optimizer",
+    "hook",
+    "cli",
+    "plugin",
+    "argo",
+    "local-seek"
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "taxueseek",
+    "url": "https://github.com/taxueseek"
+  },
+  "homepage": "https://github.com/taxueseek/agy-tune#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/taxueseek/agy-tune.git"
+  },
+  "bugs": {
+    "url": "https://github.com/taxueseek/agy-tune/issues"
+  },
+  "bin": {
+    "agy-tune": "scripts/cli.js"
+  },
+  "files": [
+    "plugin.json",
+    "hooks.json",
+    "rules/",
+    "skills/",
+    "scripts/cli.js",
+    "scripts/run-guard.sh",
+    "scripts/build-native.sh",
+    "scripts/context_guard.c",
+    "scripts/context_guard.py",
+    "scripts/doctor.py",
+    "scripts/audit_context_bloat.py",
+    "assets/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

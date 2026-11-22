@@ -1,15 +1,23 @@
 #!/bin/sh
-# Fast router for agy-tune PreToolUse context-guard hook.
-# Uses compiled native C binary (~7ms) if built via ./scripts/build-native.sh,
+# Fast zero-fork router for agy-tune PreToolUse context-guard hook.
+# Uses compiled native C binary if built via ./scripts/build-native.sh,
 # otherwise falls back seamlessly to stdlib Python 3. Fails open on error.
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_DIR=$(dirname -- "$SCRIPT_DIR")
-NATIVE_BIN="$PLUGIN_DIR/bin/context-guard"
+# Fast path when invoked from plugin root (Antigravity default hook cwd)
+if [ -x ./bin/context-guard ]; then
+  exec ./bin/context-guard
+fi
 
-if [ -x "$NATIVE_BIN" ]; then
-  exec "$NATIVE_BIN"
+case "$0" in
+  */*) SCRIPT_DIR=${0%/*} ;;
+  *)   SCRIPT_DIR=. ;;
+esac
+PLUGIN_DIR=${SCRIPT_DIR%/scripts}
+[ "$PLUGIN_DIR" = "$SCRIPT_DIR" ] && PLUGIN_DIR="$SCRIPT_DIR/.."
+
+if [ -x "$PLUGIN_DIR/bin/context-guard" ]; then
+  exec "$PLUGIN_DIR/bin/context-guard"
 fi
 
 if command -v python3 >/dev/null 2>&1; then

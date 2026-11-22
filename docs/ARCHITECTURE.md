@@ -50,6 +50,12 @@ flowchart LR
 | Hook latency on small slice p95 (20 runs) | 333.7 ms (Python) | **99.1 ms (Native C)** | **-70.3%** |
 | Idle fake-disabled MCP child processes per session | 1 per `agy` process | **0** | **-100%** |
 
-## 4. Compatibility with `rtk`
+## 4. MECE Ecosystem Synergy (`argo-search` / `local-seek` + `agy-tune` + `rtk`)
 
-`agy-tune` guards `read_file`; [`rtk`](https://github.com/rtk-ai/rtk) compresses `run_command`. They operate on disjoint tool matchers and compose cleanly with zero overlap.
+`agy-tune` has zero external dependencies by design, and composes cleanly across three orthogonal layers:
+
+- **Upstream Local Retrieval ([`argo-search`](https://github.com/taxueseek/argo) -> `local-seek` sub-skill)**: Provides `argo seek --outline`, `--dot`, `--count`, `--structural`, and BM25F-ranked local search to pinpoint exact files and line numbers before reading.
+- **Midstream Read Guard & Governance (`agy-tune`)**: Enforces `read_file` line/byte caps via a zero-fork router (`~4.5 ms` median) and audits static prefix bloat, zombie MCP servers, and session transcripts.
+- **Side-Channel Command Compression ([`rtk`](https://github.com/rtk-ai/rtk))**: Compresses `run_command` stdout/stderr noise.
+
+Each layer operates on disjoint responsibilities and tool matchers with zero overlap.

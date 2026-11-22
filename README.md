@@ -27,20 +27,33 @@
 | 宽范围多文件排查峰值上下文 | 79.9k tokens | **44.2k tokens** | **-44.8%** |
 | 宽范围多文件排查新增输入 / 缓存读取 | 82.0k / 277.0k | **44.2k / 102.8k** | **-46.1% / -62.9%** |
 | 50 KB 单行 minified 文件 Hook 延迟（20 次中位） | 288.1 ms (Python) | **7.2 ms (Native C)** | **-97.5%（39.8x 提速）** |
-| 小文件切片放行 Hook 延迟 p95 | 333.7 ms (Python) | **99.1 ms (Native C)** | **-70.3%** |
+| `run-guard.sh` 零 fork 路由放行延迟（20 次中位 / p95） | 9.39 ms / 15.46 ms | **4.55 ms / 5.04 ms** | **-51.5% / -67.4%** |
 | 每会话假禁用 MCP 僵尸子进程 | 1 个 / 会话 | **0** | **清零** |
 
 ---
 
 ## 1 分钟安装 / Quick Install
 
-### 方式一：通过 `agy plugin install`（推荐）
+### 方式一：通过 npm / npx 一键安装（推荐，自动编译原生 C 守卫并启用）
+
+```bash
+npx -y agy-tune install
+```
+
+也可直接调用内置体检与审计命令：
+
+```bash
+npx -y agy-tune doctor --workspace "$PWD"
+npx -y agy-tune audit --since 2026-11-01
+```
+
+### 方式二：通过 `agy plugin install`
 
 ```bash
 agy plugin install https://github.com/taxueseek/agy-tune
 ```
 
-### 方式二：直接克隆到全局插件目录
+### 方式三：直接克隆到全局插件目录
 
 ```bash
 git clone https://github.com/taxueseek/agy-tune.git ~/.gemini/config/plugins/agy-tune
@@ -48,13 +61,13 @@ git clone https://github.com/taxueseek/agy-tune.git ~/.gemini/config/plugins/agy
 
 安装后即自动生效（默认走纯标准库 Python 3 兜底，零依赖）。
 
-### 可选：0.2 秒编译原生 C 二进制（将 Hook 延迟压至 ~7 ms）
+### 可选：0.2 秒手动编译原生 C 二进制（使用方式二或方式三安装时）
 
 ```bash
 ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 ```
 
-`hooks.json` 通过相对路径 `./scripts/run-guard.sh` 自动探测：存在 `bin/context-guard` 时直走原生 C，否则无缝回退 Python 3。
+`hooks.json` 通过相对路径 `./scripts/run-guard.sh` 以零 fork 方式自动探测：存在 `bin/context-guard` 时直接 `exec` 原生 C 二进制，否则无缝回退 Python 3。
 
 ---
 
@@ -86,19 +99,29 @@ Agent 会自动采集本机指标、按 MECE 拆解瓶颈、给出 2–3 套可�
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 无范围从头读取的最大字节数（防单行 minified 大文件） |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
 
-> **配合 `rtk` 使用**：`agy-tune` 专注治理 `read_file` 与环境配置，[`rtk`](https://github.com/rtk-ai/rtk) 专注压缩 `run_command` 终端输出，两者作用于互斥工具，天然兼容、零冲突。
+---
+
+## 推荐三层协同组合（可选）/ Optional MECE Stack
+
+`agy-tune` 本身零外部依赖，开箱即用。若希望进一步压低搜索与终端输出的 Token 消耗，可按三层正交分工自由组合：
+
+| 层级 | 工具 | 职责与安装 |
+| :--- | :--- | :--- |
+| **上游本机精准定位** | [`argo-search`](https://github.com/taxueseek/argo) 内置 `local-seek` 子技能 | 通过 `argo seek --outline` 抽大纲、`--dot` 穿透软链与隐藏目录、`--count` 先统计命中，解决「要读哪几行」。安装：`npx -y argo-search` |
+| **中游读文件守卫与体检** | **`agy-tune`**（本插件） | `read_file` 250 行与 32 KB 硬守卫（~4.5 ms）、反膨胀规则、环境体检与历史日志审计。安装：`npx -y agy-tune install` |
+| **旁路终端输出压缩** | [`rtk`](https://github.com/rtk-ai/rtk) | 压缩 `run_command` 终端输出噪音，与 `agy-tune` 作用于互斥工具，零冲突。 |
 
 ---
 
 ## 卸载与回滚 / Uninstall
 
 ```bash
-# 临时关闭
-agy plugin disable agy-tune
+# 通过 npx 一键停用并卸载
+npx -y agy-tune uninstall
 
-# 彻底卸载
+# 或使用 agy 原生命令
+agy plugin disable agy-tune
 agy plugin uninstall agy-tune
-# 或删除目录 ~/.gemini/config/plugins/agy-tune
 ```
 
 ---
@@ -107,14 +130,16 @@ agy plugin uninstall agy-tune
 
 ```text
 agy-tune/
+├── package.json                 # npm 发布清单（npx -y agy-tune install）
 ├── plugin.json                  # Antigravity 原生插件清单
 ├── hooks.json                   # PreToolUse Hook（相对路径，零硬编码）
 ├── rules/AGENTS.md              # 反上下文膨胀核心规则
 ├── skills/agy-tune/SKILL.md     # 内置体检分析与优化 Skill
 ├── scripts/
-│   ├── run-guard.sh             # 原生 C / Python 自动路由包装器
+│   ├── cli.js                   # 零依赖 Node CLI（install/uninstall/doctor/audit）
+│   ├── run-guard.sh             # 零 fork 原生 C / Python 自动路由包装器
 │   ├── build-native.sh          # 可选本地编译脚本
-│   ├── context_guard.c          # 零依赖 C99 守卫（~7 ms）
+│   ├── context_guard.c          # 零依赖 C99 守卫
 │   ├── context_guard.py         # 纯标准库 Python 兜底实现
 │   ├── doctor.py                # 环境体检器
 │   └── audit_context_bloat.py   # 历史会话膨胀审计器
