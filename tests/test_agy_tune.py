@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ def call_hook(cmd: list[str], payload: str, env_extra: dict[str, str] | None = N
     env = os.environ.copy()
     env.pop("AGY_CONTEXT_GUARD_MAX_LINES", None)
     env.pop("AGY_CONTEXT_GUARD_MAX_BYTES", None)
+    env.pop("AGY_CONTEXT_GUARD_CACHE_FILE", None)
+    env["AGY_CONTEXT_GUARD_DEDUP_SEC"] = "0"
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
@@ -78,7 +81,41 @@ class ContextGuardTests(unittest.TestCase):
 
     def test_minified_and_binary(self) -> None:
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.minified)}}}, "deny")
+        # Ranged read on a minified single-line file must still enforce MAX_BYTES
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.minified), "StartLine": 1, "EndLine": 1}}},
+            "deny",
+        )
+        # StartLine-only read on a 2nd-line giant blob must also enforce MAX_BYTES
+        giant_l2 = self.tmp / "giant_line2.log"
+        giant_l2.write_text("header\n" + ("y" * 45000) + "\n", encoding="utf-8")
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(giant_l2), "StartLine": 2}}},
+            "deny",
+        )
+        # Small slice inside a >MAX_BYTES multi-line file should be allowed
+        big_normal = self.tmp / "big_normal.txt"
+        big_normal.write_text("\n".join(f"normal line {i:04d} " + ("a" * 80) for i in range(1, 501)) + "\n", encoding="utf-8")
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(big_normal), "StartLine": 1, "EndLine": 50}}},
+            "allow",
+        )
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.image)}}}, "allow")
+
+    def test_deny_reasons_include_handoff_hint(self) -> None:
+        cases = [
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}},
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}},
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.minified), "StartLine": 1, "EndLine": 1}}},
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 50, "EndLine": 10}}},
+        ]
+        for payload in cases:
+            raw = json.dumps(payload, ensure_ascii=False)
+            for label, cmd in self.targets:
+                with self.subTest(impl=label, args=payload["toolCall"]["args"]):
+                    res = call_hook(cmd, raw)
+                    self.assertEqual(res.get("decision"), "deny")
+                    self.assertIn("Next:", res.get("reason", ""), msg=f"{label}: {res}")
 
     def test_cjk_env_and_fail_open(self) -> None:
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.cjk)}}}, "deny")
@@ -86,6 +123,45 @@ class ContextGuardTests(unittest.TestCase):
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}}, "deny", env_extra={"AGY_CONTEXT_GUARD_MAX_LINES": "50"})
         self.assertAllImpls("", "allow")
         self.assertAllImpls("{broken json", "allow")
+
+    def test_duplicate_read_guard_and_mtime_invalidation(self) -> None:
+        for label, cmd in self.targets:
+            with self.subTest(impl=label):
+                target = self.tmp / f"dedup_{label}.py"
+                target.write_text("\n".join(f"line {i}" for i in range(1, 121)) + "\n", encoding="utf-8")
+                cache = self.tmp / f"cache_{label}.tsv"
+                env_on = {
+                    "AGY_CONTEXT_GUARD_DEDUP_SEC": "60",
+                    "AGY_CONTEXT_GUARD_CACHE_FILE": str(cache),
+                }
+                p_slice = json.dumps({"conversationId": "sess-A", "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 1, "EndLine": 80}}})
+                p_sub = json.dumps({"conversationId": "sess-A", "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 10, "EndLine": 40}}})
+                p_other = json.dumps({"conversationId": "sess-A", "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 81, "EndLine": 120}}})
+                p_other_session = json.dumps({"conversationId": "sess-B", "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 1, "EndLine": 80}}})
+
+                # First read allowed; identical & sub-range immediately denied; disjoint range allowed
+                self.assertEqual(call_hook(cmd, p_slice, env_extra=env_on)["decision"], "allow")
+                dup_res = call_hook(cmd, p_slice, env_extra=env_on)
+                self.assertEqual(dup_res["decision"], "deny")
+                self.assertIn("duplicate read", dup_res.get("reason", ""))
+                self.assertIn("lines 1-80", dup_res.get("reason", ""))
+                self.assertIn("Next:", dup_res.get("reason", ""))
+                self.assertEqual(call_hook(cmd, p_sub, env_extra=env_on)["decision"], "deny")
+                self.assertEqual(call_hook(cmd, p_other, env_extra=env_on)["decision"], "allow")
+
+                # Different session must NOT be blocked by sess-A's cache
+                self.assertEqual(call_hook(cmd, p_other_session, env_extra=env_on)["decision"], "allow")
+
+                # Editing the file (size/mtime change) immediately allows re-reading the same range
+                target.write_text("\n".join(f"edited line {i}" for i in range(1, 125)) + "\n", encoding="utf-8")
+                self.assertEqual(call_hook(cmd, p_slice, env_extra=env_on)["decision"], "allow")
+
+                # Setting DEDUP_SEC=0 disables duplicate read guard
+                env_off = {
+                    "AGY_CONTEXT_GUARD_DEDUP_SEC": "0",
+                    "AGY_CONTEXT_GUARD_CACHE_FILE": str(cache),
+                }
+                self.assertEqual(call_hook(cmd, p_slice, env_extra=env_off)["decision"], "allow")
 
 
 class DoctorAndAuditTests(unittest.TestCase):
@@ -157,6 +233,93 @@ class DoctorAndAuditTests(unittest.TestCase):
             self.assertEqual(summary["first_edit_ctx_median"], 80000)
             self.assertEqual(summary["oversized_gt250_slices"], 1)
             self.assertEqual(summary["work_efficiently_reminders"], 1)
+
+
+class ContractAndParityGateTests(unittest.TestCase):
+    def test_c_and_python_constants_and_binary_exts_parity(self) -> None:
+        c_src = (SCRIPTS / "context_guard.c").read_text(encoding="utf-8")
+        py_src = PY_GUARD.read_text(encoding="utf-8")
+
+        c_consts = {
+            "MAX_LINES": int(re.search(r"#define\s+DEFAULT_MAX_LINES\s+(\d+)", c_src).group(1)),
+            "MAX_BYTES": int(re.search(r"#define\s+DEFAULT_MAX_BYTES\s+(\d+)", c_src).group(1)),
+            "DEDUP_SEC": int(re.search(r"#define\s+DEFAULT_DEDUP_SEC\s+(\d+)", c_src).group(1)),
+            "MAX_CACHE_ENTRIES": int(re.search(r"#define\s+MAX_CACHE_ENTRIES\s+(\d+)", c_src).group(1)),
+        }
+        py_consts = {
+            "MAX_LINES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1)),
+            "MAX_BYTES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1)),
+            "DEDUP_SEC": int(re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1)),
+            "MAX_CACHE_ENTRIES": int(re.search(r"MAX_CACHE_ENTRIES\s*=\s*(\d+)", py_src).group(1)),
+        }
+        self.assertEqual(c_consts, py_consts)
+
+        c_exts_block = re.search(r"BINARY_EXTS\[\]\s*=\s*\{(.*?)\};", c_src, re.S).group(1)
+        py_exts_block = re.search(r"BINARY_EXTS\s*=\s*\{(.*?)\}", py_src, re.S).group(1)
+        c_exts = set(re.findall(r'"(\.[a-z0-9]+)"', c_exts_block))
+        py_exts = set(re.findall(r'"(\.[a-z0-9]+)"', py_exts_block))
+        self.assertEqual(c_exts, py_exts)
+
+    def test_native_binary_freshness(self) -> None:
+        if NATIVE_BIN.is_file():
+            c_mtime = (SCRIPTS / "context_guard.c").stat().st_mtime
+            bin_mtime = NATIVE_BIN.stat().st_mtime
+            self.assertGreaterEqual(
+                bin_mtime,
+                c_mtime,
+                msg="bin/context-guard is older than scripts/context_guard.c; run ./scripts/build-native.sh",
+            )
+
+    def test_version_and_manifest_ssot(self) -> None:
+        plugin_meta = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        pkg_meta = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_meta["version"], pkg_meta["version"])
+
+        cli_src = (SCRIPTS / "cli.js").read_text(encoding="utf-8")
+        copy_block = re.search(r"const COPY_ITEMS\s*=\s*\[(.*?)\];", cli_src, re.S).group(1)
+        copy_items = set(re.findall(r'"([^"]+)"', copy_block))
+        for required in ("plugin.json", "hooks.json", "rules", "skills", "scripts"):
+            self.assertIn(required, copy_items)
+
+        pkg_files = set(pkg_meta.get("files") or [])
+        for required in (
+            "plugin.json",
+            "hooks.json",
+            "rules/",
+            "skills/",
+            "scripts/cli.js",
+            "scripts/run-guard.sh",
+            "scripts/build-native.sh",
+            "scripts/context_guard.c",
+            "scripts/context_guard.py",
+            "scripts/doctor.py",
+            "scripts/audit_context_bloat.py",
+        ):
+            self.assertIn(required, pkg_files)
+
+    def test_cli_help_covers_dispatch_and_readme_defaults(self) -> None:
+        cli_src = (SCRIPTS / "cli.js").read_text(encoding="utf-8")
+        help_text = re.search(r"function printHelp\(\)\s*\{(.*?)\n\}", cli_src, re.S).group(1)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+        for subcmd in ("install", "uninstall", "doctor", "audit", "--version", "--help"):
+            self.assertIn(subcmd, help_text, msg=f"printHelp() missing subcmd {subcmd}")
+
+        py_src = PY_GUARD.read_text(encoding="utf-8")
+        expected_defaults = {
+            "AGY_CONTEXT_GUARD_MAX_LINES": re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1),
+            "AGY_CONTEXT_GUARD_MAX_BYTES": re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1),
+            "AGY_CONTEXT_GUARD_DEDUP_SEC": re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1),
+        }
+        for env_name, val in expected_defaults.items():
+            pattern = rf"\|\s*`{env_name}`\s*\|\s*`{val}`\s*\|"
+            self.assertRegex(readme, pattern, msg=f"README default mismatch for {env_name}={val}")
+
+    def test_prefix_budget_ratchet(self) -> None:
+        rules_bytes = (ROOT / "rules" / "AGENTS.md").stat().st_size
+        skill_bytes = (ROOT / "skills" / "agy-tune" / "SKILL.md").stat().st_size
+        self.assertLessEqual(rules_bytes, 1800, msg=f"rules/AGENTS.md bloated to {rules_bytes}B (cap 1800B)")
+        self.assertLessEqual(skill_bytes, 3600, msg=f"skills/agy-tune/SKILL.md bloated to {skill_bytes}B (cap 3600B)")
 
 
 if __name__ == "__main__":

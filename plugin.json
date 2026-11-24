@@ -1,7 +1,7 @@
 {
   "name": "agy-tune",
   "displayName": "AGY Tune",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "description": "Antigravity CLI performance & token optimizer: anti-context-bloat rules, native C/Python read_file guard hook, and built-in environment diagnostics & optimization skill.",
   "logo": "assets/logo.svg",
   "author": {

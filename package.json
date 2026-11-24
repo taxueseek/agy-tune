@@ -1,6 +1,6 @@
 {
   "name": "agy-tune",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "description": "Antigravity CLI (agy) performance & token optimizer: anti-context-bloat rules, ~4.5ms zero-fork native C/Python read_file guard hook, and built-in environment diagnostics.",
   "keywords": [
     "antigravity",
@@ -49,6 +49,9 @@
   ],
   "engines": {
     "node": ">=18"
+  },
+  "scripts": {
+    "test": "sh scripts/pre-commit"
   },
   "dependencies": {},
   "devDependencies": {}

@@ -36,7 +36,7 @@ flowchart LR
 ```
 
 - **Soft Layer (`rules/AGENTS.md`)**: Guides the model to locate symbols with `rg -n` / `git ls-files` first and read 150–200 line slices. In A/B testing, the rule layer alone eliminates nearly all violations proactively.
-- **Hard Guard (`hooks.json` + `run-guard.sh`)**: Enforces a 250-line cap, a 32 KB `O(1)` byte cap on unbounded top-of-file reads, and `StartLine <= EndLine` validation. Binary/media extensions and parse errors always fail open (`allow`).
+- **Hard Guard (`hooks.json` + `run-guard.sh`)**: Enforces a 250-line cap, a 32 KB byte cap on both unbounded and ranged reads (early-stopping scan when `st_size > 32 KB`), `StartLine <= EndLine` validation, structured `Next:` handoff hints on deny, and a session-isolated 60-second unchanged duplicate-range read guard (invalidated automatically when `mtime` or `size` changes; configurable via `AGY_CONTEXT_GUARD_DEDUP_SEC`). Binary/media extensions and parse/IO errors always fail open (`allow`).
 - **Zero-Dependency Portability**: `hooks.json` uses the relative command `./scripts/run-guard.sh` (Antigravity sets hook `cwd` to the plugin root). Out of the box it runs on stdlib Python 3; running `./scripts/build-native.sh` compiles `context_guard.c` in ~0.2s for ~7 ms native execution.
 - **Self-Audit & Optimization (`skills/agy-tune/SKILL.md` + `doctor.py` + `audit_context_bloat.py`)**: Lets any user inspect their own Antigravity environment with data and apply safe, reversible fixes.
 

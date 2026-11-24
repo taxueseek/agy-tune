@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """agy-tune PreToolUse context-guard hook for read_file (stdlib Python fallback).
 
-Blocks unbounded, oversized (>MAX_LINES), invalid-range (start > end), or
-huge/minified (>MAX_BYTES) text reads so <work_efficiently> cannot trigger
-whole-file context bloat. Fails open on errors or binary/media files.
+Blocks unbounded, oversized (>MAX_LINES), invalid-range (start > end),
+huge/minified (>MAX_BYTES), or unchanged duplicate-range text reads so
+<work_efficiently> cannot trigger whole-file or read-loop context bloat.
+Fails open on errors or binary/media files.
 """
 
 from __future__ import annotations
@@ -11,9 +12,13 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+import time
 
 MAX_LINES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250"))
 MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
+DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
+MAX_CACHE_ENTRIES = 64
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
     ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
@@ -40,6 +45,106 @@ def _count_lines(path: str, limit: int) -> int:
     return count
 
 
+def _range_bytes_up_to(path: str, start_line: int, end_line: int, max_bytes: int) -> int:
+    total = 0
+    with open(path, "rb") as fh:
+        for idx, chunk in enumerate(fh, 1):
+            if idx < start_line:
+                continue
+            if idx > end_line:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return total
+    return total
+
+
+def _sanitize_session_key(val: object) -> str:
+    if not val or not isinstance(val, str):
+        return "default"
+    cleaned = "".join(ch for ch in val if ord(ch) >= 0x20 and ch not in "\t\n\r").strip()
+    return cleaned[:127] if cleaned else "default"
+
+
+def _extract_session_key(payload: dict) -> str:
+    for key in ("conversationId", "sessionId", "conversation_id", "session_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return _sanitize_session_key(val)
+    env_v = os.environ.get("AGY_CONTEXT_GUARD_SESSION_ID") or os.environ.get("AGY_SESSION_ID")
+    return _sanitize_session_key(env_v)
+
+
+def _cache_path() -> str:
+    override = os.environ.get("AGY_CONTEXT_GUARD_CACHE_FILE", "").strip()
+    if override:
+        return override
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(tempfile.gettempdir(), f"agy-tune-read-cache-{uid}.tsv")
+
+
+def _check_and_record_dedup(session: str, path: str, start: int, end: int, mtime: int, size: int) -> dict | None:
+    if DEDUP_SEC <= 0:
+        return None
+    cpath = _cache_path()
+    now = int(time.time())
+    kept: list[tuple[int, str, int, int, int, int, str]] = []
+    dup_age: int | None = None
+    dup_start = 0
+    dup_end = 0
+
+    try:
+        if os.path.isfile(cpath):
+            with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    parts = raw.rstrip("\r\n").split("\t", 6)
+                    if len(parts) != 7:
+                        continue
+                    try:
+                        ts = int(parts[0])
+                        sess = parts[1]
+                        s, e, mt, sz = (int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]))
+                    except ValueError:
+                        continue
+                    p = parts[6]
+                    age = now - ts
+                    if age < 0 or age > DEDUP_SEC:
+                        continue
+                    kept.append((ts, sess, s, e, mt, sz, p))
+                    if sess == session and p == path and mt == mtime and sz == size and start >= s and end <= e:
+                        if dup_age is None or age < dup_age:
+                            dup_age = age
+                            dup_start = s
+                            dup_end = e
+    except OSError:
+        return None
+
+    if dup_age is not None:
+        bname = os.path.basename(path)
+        return {
+            "decision": "deny",
+            "reason": (
+                f"context-guard: duplicate read of {bname} lines {start}-{end} "
+                f"(unchanged, already covered by lines {dup_start}-{dup_end} read {dup_age}s ago within {DEDUP_SEC}s window). "
+                "Next: reuse content in context, edit the file, or read a different line range."
+            ),
+        }
+
+    kept.append((now, session, start, end, mtime, size, path))
+    if len(kept) > MAX_CACHE_ENTRIES:
+        kept = kept[-MAX_CACHE_ENTRIES:]
+
+    try:
+        tmp = f"{cpath}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for ts, sess, s, e, mt, sz, p in kept:
+                fh.write(f"{ts}\t{sess}\t{s}\t{e}\t{mt}\t{sz}\t{p}\n")
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+    return None
+
+
 def evaluate(payload: dict) -> dict:
     tool_call = payload.get("toolCall") or {}
     if tool_call.get("name") != "read_file":
@@ -54,9 +159,17 @@ def evaluate(payload: dict) -> dict:
     if ext in BINARY_EXTS:
         return {"decision": "allow"}
 
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"decision": "allow"}
+    mtime = int(st.st_mtime)
+    size = int(st.st_size)
+
     start = _to_int(args.get("StartLine"))
     end = _to_int(args.get("EndLine"))
     bname = os.path.basename(path)
+    session = _extract_session_key(payload)
 
     if start is not None and end is not None:
         if start < 1 or end < start:
@@ -64,7 +177,7 @@ def evaluate(payload: dict) -> dict:
                 "decision": "deny",
                 "reason": (
                     f"context-guard: invalid line range ({start}-{end}) for {bname}. "
-                    "Provide 1-based StartLine <= EndLine (<=200 lines per slice)."
+                    "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice)."
                 ),
             }
         span = end - start + 1
@@ -72,11 +185,28 @@ def evaluate(payload: dict) -> dict:
             return {
                 "decision": "deny",
                 "reason": (
-                    f"context-guard: requested {span} lines ({start}-{end}) of "
-                    f"{bname}, exceeding {MAX_LINES}-line cap. "
-                    "Use rg -n first, then read <=200 lines per slice."
+                    f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
+                    f"exceeding {MAX_LINES}-line cap. "
+                    f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
                 ),
             }
+        if size > MAX_BYTES:
+            try:
+                slice_bytes = _range_bytes_up_to(path, start, end, MAX_BYTES)
+            except OSError:
+                slice_bytes = 0
+            if slice_bytes > MAX_BYTES:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"context-guard: lines {start}-{end} of {bname} exceed {MAX_BYTES}-byte cap "
+                        f"({slice_bytes}+ bytes, file {size} bytes). "
+                        "Next: read a narrower slice or inspect with rg / ByteOffset."
+                    ),
+                }
+        dup = _check_and_record_dedup(session, path, start, end, mtime, size)
+        if dup is not None:
+            return dup
         return {"decision": "allow"}
 
     if start is not None and start < 1:
@@ -84,20 +214,19 @@ def evaluate(payload: dict) -> dict:
             "decision": "deny",
             "reason": (
                 f"context-guard: invalid StartLine ({start}) for {bname}. "
-                "Use 1-based line numbers."
+                "Next: use 1-based line numbers."
             ),
         }
 
     effective_start = start if (start is not None and start > 1) else 1
     try:
-        size = os.path.getsize(path)
         if effective_start == 1 and size > MAX_BYTES:
             return {
                 "decision": "deny",
                 "reason": (
                     f"context-guard: {bname} is {size} bytes "
                     f"(>{MAX_BYTES}-byte cap for unbounded read). "
-                    "Use rg -n first, then read_file with StartLine/EndLine (<=200 lines)."
+                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
                 ),
             }
         need_limit = effective_start - 1 + MAX_LINES
@@ -110,12 +239,31 @@ def evaluate(payload: dict) -> dict:
         return {
             "decision": "deny",
             "reason": (
-                f"context-guard: {bname} has >{need_limit} lines "
-                f"(>{MAX_LINES} lines from line {effective_start}). "
-                "Do not read whole large files; run rg -n first, "
-                "then call read_file with StartLine/EndLine (<=200 lines)."
+                f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
+                f">{MAX_LINES} lines from line {effective_start}). "
+                f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
             ),
         }
+
+    effective_end = max(effective_start, lines)
+    if effective_start > 1 and size > MAX_BYTES:
+        try:
+            slice_bytes = _range_bytes_up_to(path, effective_start, effective_end, MAX_BYTES)
+        except OSError:
+            slice_bytes = 0
+        if slice_bytes > MAX_BYTES:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"context-guard: lines {effective_start}-{effective_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                    f"({slice_bytes}+ bytes, file {size} bytes). "
+                    "Next: read a narrower slice or inspect with rg / ByteOffset."
+                ),
+            }
+
+    dup = _check_and_record_dedup(session, path, effective_start, effective_end, mtime, size)
+    if dup is not None:
+        return dup
 
     return {"decision": "allow"}
 

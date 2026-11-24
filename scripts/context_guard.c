@@ -14,9 +14,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #define DEFAULT_MAX_LINES 250
 #define DEFAULT_MAX_BYTES 32768
+#define DEFAULT_DEDUP_SEC 60
+#define MAX_CACHE_ENTRIES 64
 #define MAX_STDIN_BYTES   (2 * 1024 * 1024)
 
 static const char *const BINARY_EXTS[] = {
@@ -33,6 +37,185 @@ static long env_positive_long(const char *name, long fallback) {
     long val = strtol(v, &end, 10);
     if (end == v || *end != '\0' || val <= 0) return fallback;
     return val;
+}
+
+static long env_nonneg_long(const char *name, long fallback) {
+    const char *v = getenv(name);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    long val = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || val < 0) return fallback;
+    return val;
+}
+
+typedef struct {
+    long long ts;
+    char session[128];
+    long start;
+    long end;
+    long long mtime;
+    long long size;
+    char path[4096];
+} ReadCacheEntry;
+
+static void get_cache_path(char *out, size_t out_cap) {
+    const char *override = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
+    if (override && *override) {
+        snprintf(out, out_cap, "%s", override);
+        return;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    size_t tlen = strlen(tmpdir);
+    const char *sep = (tlen > 0 && tmpdir[tlen - 1] == '/') ? "" : "/";
+    snprintf(out, out_cap, "%s%sagy-tune-read-cache-%lu.tsv", tmpdir, sep, (unsigned long)getuid());
+}
+
+static void sanitize_session_key(const char *src, char *out, size_t out_cap) {
+    if (!src || !*src || out_cap == 0) {
+        if (out_cap > 0) snprintf(out, out_cap, "default");
+        return;
+    }
+    size_t len = 0;
+    for (; *src && len + 1 < out_cap; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == '\t' || c == '\n' || c == '\r' || c < 0x20) continue;
+        out[len++] = (char)c;
+    }
+    while (len > 0 && out[len - 1] == ' ') len--;
+    size_t lead = 0;
+    while (lead < len && out[lead] == ' ') lead++;
+    if (lead > 0 && lead < len) {
+        memmove(out, out + lead, len - lead);
+        len -= lead;
+    } else if (lead == len) {
+        len = 0;
+    }
+    if (len == 0) {
+        snprintf(out, out_cap, "default");
+    } else {
+        out[len] = '\0';
+    }
+}
+
+static bool check_and_record_dedup(const char *session, const char *path, const char *bname,
+                                   long req_start, long req_end,
+                                   long long mtime, long long size,
+                                   long dedup_sec, char *reason_out, size_t reason_cap) {
+    if (dedup_sec <= 0) return false;
+
+    char cpath[4096];
+    get_cache_path(cpath, sizeof(cpath));
+    long long now = (long long)time(NULL);
+
+    ReadCacheEntry *kept = calloc(MAX_CACHE_ENTRIES + 1, sizeof(ReadCacheEntry));
+    if (!kept) return false;
+    size_t kept_n = 0;
+    long long dup_age = -1;
+    long dup_start = 0, dup_end = 0;
+
+    FILE *fp = fopen(cpath, "r");
+    if (fp) {
+        char line[4800];
+        while (fgets(line, sizeof(line), fp)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            char *p1 = strchr(line, '\t');
+            if (!p1) continue;
+            *p1++ = '\0';
+            char *p2 = strchr(p1, '\t');
+            if (!p2) continue;
+            *p2++ = '\0';
+            char *p3 = strchr(p2, '\t');
+            if (!p3) continue;
+            *p3++ = '\0';
+            char *p4 = strchr(p3, '\t');
+            if (!p4) continue;
+            *p4++ = '\0';
+            char *p5 = strchr(p4, '\t');
+            if (!p5) continue;
+            *p5++ = '\0';
+            char *p6 = strchr(p5, '\t');
+            if (!p6) continue;
+            *p6++ = '\0';
+
+            long long ts = strtoll(line, NULL, 10);
+            const char *sess = p1;
+            long s = strtol(p2, NULL, 10);
+            long e = strtol(p3, NULL, 10);
+            long long mt = strtoll(p4, NULL, 10);
+            long long sz = strtoll(p5, NULL, 10);
+            long long age = now - ts;
+            if (age < 0 || age > dedup_sec) continue;
+
+            if (strcmp(sess, session) == 0 && strcmp(p6, path) == 0 &&
+                mt == mtime && sz == size && req_start >= s && req_end <= e) {
+                if (dup_age < 0 || age < dup_age) {
+                    dup_age = age;
+                    dup_start = s;
+                    dup_end = e;
+                }
+            }
+
+            if (kept_n == MAX_CACHE_ENTRIES) {
+                memmove(&kept[0], &kept[1], (MAX_CACHE_ENTRIES - 1) * sizeof(ReadCacheEntry));
+                kept_n = MAX_CACHE_ENTRIES - 1;
+            }
+            kept[kept_n].ts = ts;
+            snprintf(kept[kept_n].session, sizeof(kept[kept_n].session), "%s", sess);
+            kept[kept_n].start = s;
+            kept[kept_n].end = e;
+            kept[kept_n].mtime = mt;
+            kept[kept_n].size = sz;
+            snprintf(kept[kept_n].path, sizeof(kept[kept_n].path), "%s", p6);
+            kept_n++;
+        }
+        fclose(fp);
+    }
+
+    if (dup_age >= 0) {
+        snprintf(reason_out, reason_cap,
+                 "context-guard: duplicate read of %s lines %ld-%ld "
+                 "(unchanged, already covered by lines %ld-%ld read %llds ago within %lds window). "
+                 "Next: reuse content in context, edit the file, or read a different line range.",
+                 bname, req_start, req_end, dup_start, dup_end, dup_age, dedup_sec);
+        free(kept);
+        return true;
+    }
+
+    if (kept_n == MAX_CACHE_ENTRIES) {
+        memmove(&kept[0], &kept[1], (MAX_CACHE_ENTRIES - 1) * sizeof(ReadCacheEntry));
+        kept_n = MAX_CACHE_ENTRIES - 1;
+    }
+    kept[kept_n].ts = now;
+    snprintf(kept[kept_n].session, sizeof(kept[kept_n].session), "%s", session);
+    kept[kept_n].start = req_start;
+    kept[kept_n].end = req_end;
+    kept[kept_n].mtime = mtime;
+    kept[kept_n].size = size;
+    snprintf(kept[kept_n].path, sizeof(kept[kept_n].path), "%s", path);
+    kept_n++;
+
+    char tmp_path[4200];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", cpath, (long)getpid());
+    FILE *out = fopen(tmp_path, "w");
+    if (out) {
+        for (size_t i = 0; i < kept_n; i++) {
+            fprintf(out, "%lld\t%s\t%ld\t%ld\t%lld\t%lld\t%s\n",
+                    kept[i].ts, kept[i].session, kept[i].start, kept[i].end,
+                    kept[i].mtime, kept[i].size, kept[i].path);
+        }
+        if (fclose(out) == 0) {
+            rename(tmp_path, cpath);
+        } else {
+            remove(tmp_path);
+        }
+    }
+
+    free(kept);
+    return false;
 }
 
 static void print_allow(void) {
@@ -244,6 +427,61 @@ static long count_lines_up_to(const char *path, long limit, bool *io_err) {
     return lines;
 }
 
+static long range_bytes_up_to(const char *path, long start_line, long end_line,
+                              long max_bytes, bool *io_err) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        *io_err = true;
+        return 0;
+    }
+    unsigned char buf[16384];
+    long cur_line = 1;
+    long total = 0;
+    size_t nread = 0;
+    while ((nread = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        for (size_t i = 0; i < nread; i++) {
+            if (cur_line >= start_line && cur_line <= end_line) {
+                total++;
+                if (total > max_bytes) {
+                    fclose(fp);
+                    return total;
+                }
+            }
+            if (buf[i] == '\n') {
+                cur_line++;
+                if (cur_line > end_line) {
+                    fclose(fp);
+                    return total;
+                }
+            }
+        }
+    }
+    if (ferror(fp)) {
+        *io_err = true;
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    return total;
+}
+
+static void extract_session_key(const char *raw, char *out, size_t out_cap) {
+    static const char *const KEYS[] = {
+        "conversationId", "sessionId", "conversation_id", "session_id", NULL
+    };
+    char buf[128] = {0};
+    for (int i = 0; KEYS[i]; i++) {
+        const char *v = find_obj_key(raw, KEYS[i]);
+        if (v && parse_json_string(v, buf, sizeof(buf)) && *buf) {
+            sanitize_session_key(buf, out, out_cap);
+            return;
+        }
+    }
+    const char *env_v = getenv("AGY_CONTEXT_GUARD_SESSION_ID");
+    if (!env_v || !*env_v) env_v = getenv("AGY_SESSION_ID");
+    sanitize_session_key(env_v, out, out_cap);
+}
+
 static char *read_all_stdin(void) {
     size_t cap = 4096, len = 0;
     char *buf = malloc(cap);
@@ -324,19 +562,23 @@ int main(void) {
 
     long max_lines = env_positive_long("AGY_CONTEXT_GUARD_MAX_LINES", DEFAULT_MAX_LINES);
     long max_bytes = env_positive_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEFAULT_MAX_BYTES);
+    long dedup_sec = env_nonneg_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEFAULT_DEDUP_SEC);
 
     long start = 0, end = 0;
     bool has_start = parse_opt_int(find_obj_key(args, "StartLine"), &start);
     bool has_end = parse_opt_int(find_obj_key(args, "EndLine"), &end);
 
-    char reason[512];
+    char session[128];
+    extract_session_key(raw, session, sizeof(session));
+
+    char reason[1024];
     const char *bname = base_name(path);
 
     if (has_start && has_end) {
         if (start < 1 || end < start) {
             snprintf(reason, sizeof(reason),
                      "context-guard: invalid line range (%ld-%ld) for %s. "
-                     "Provide 1-based StartLine <= EndLine (<=200 lines per slice).",
+                     "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice).",
                      start, end, bname);
             print_deny(reason);
             free(raw);
@@ -345,9 +587,29 @@ int main(void) {
         long span = end - start + 1;
         if (span > max_lines) {
             snprintf(reason, sizeof(reason),
-                     "context-guard: requested %ld lines (%ld-%ld) of %s, exceeding %ld-line cap. "
-                     "Use rg -n first, then read <=200 lines per slice.",
-                     span, start, end, bname, max_lines);
+                     "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap. "
+                     "Next: locate target lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                     span, start, end, bname, (long long)st.st_size, max_lines, bname);
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
+        if ((long long)st.st_size > (long long)max_bytes) {
+            bool bio_err = false;
+            long slice_bytes = range_bytes_up_to(path, start, end, max_bytes, &bio_err);
+            if (!bio_err && slice_bytes > max_bytes) {
+                snprintf(reason, sizeof(reason),
+                         "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
+                         "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                         start, end, bname, max_bytes, slice_bytes, (long long)st.st_size);
+                print_deny(reason);
+                free(raw);
+                return 0;
+            }
+        }
+        if (check_and_record_dedup(session, path, bname, start, end,
+                                   (long long)st.st_mtime, (long long)st.st_size,
+                                   dedup_sec, reason, sizeof(reason))) {
             print_deny(reason);
             free(raw);
             return 0;
@@ -359,7 +621,7 @@ int main(void) {
 
     if (has_start && start < 1) {
         snprintf(reason, sizeof(reason),
-                 "context-guard: invalid StartLine (%ld) for %s. Use 1-based line numbers.",
+                 "context-guard: invalid StartLine (%ld) for %s. Next: use 1-based line numbers.",
                  start, bname);
         print_deny(reason);
         free(raw);
@@ -371,8 +633,8 @@ int main(void) {
     if (effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
         snprintf(reason, sizeof(reason),
                  "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read). "
-                 "Use rg -n first, then read_file with StartLine/EndLine (<=200 lines).",
-                 bname, (long long)st.st_size, max_bytes);
+                 "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                 bname, (long long)st.st_size, max_bytes, bname);
         print_deny(reason);
         free(raw);
         return 0;
@@ -390,10 +652,32 @@ int main(void) {
     long remaining = lines - (effective_start - 1);
     if (remaining > max_lines) {
         snprintf(reason, sizeof(reason),
-                 "context-guard: %s has >%ld lines (>%ld lines from line %ld). "
-                 "Do not read whole large files; run rg -n first, "
-                 "then call read_file with StartLine/EndLine (<=200 lines).",
-                 bname, need_limit, max_lines, effective_start);
+                 "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld). "
+                 "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                 bname, need_limit, (long long)st.st_size, max_lines, effective_start, bname);
+        print_deny(reason);
+        free(raw);
+        return 0;
+    }
+
+    long effective_end = (lines > effective_start) ? lines : effective_start;
+    if (effective_start > 1 && (long long)st.st_size > (long long)max_bytes) {
+        bool bio_err = false;
+        long slice_bytes = range_bytes_up_to(path, effective_start, effective_end, max_bytes, &bio_err);
+        if (!bio_err && slice_bytes > max_bytes) {
+            snprintf(reason, sizeof(reason),
+                     "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
+                     "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                     effective_start, effective_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
+    }
+
+    if (check_and_record_dedup(session, path, bname, effective_start, effective_end,
+                               (long long)st.st_mtime, (long long)st.st_size,
+                               dedup_sec, reason, sizeof(reason))) {
         print_deny(reason);
         free(raw);
         return 0;
