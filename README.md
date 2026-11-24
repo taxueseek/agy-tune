@@ -98,6 +98,7 @@ Agent 会自动采集本机指标、按 MECE 拆解瓶颈、给出 2–3 套可�
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数 / 切片跨度 |
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（覆盖无范围与带范围单行 minified 大文件） |
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同一会话内未修改文件同区间（或子区间）重复读取拦截窗口（秒，`0` 关闭；按会话 ID 隔离，文件 `mtime`/`size` 变更后自动放行） |
+| `AGY_CONTEXT_GUARD_MODE` | `clamp` | 超行处理模式：`clamp`（默认，通过 Antigravity 原生 `overwrite` 自动钳位至 200 行并当场放行，省 1 轮重试推理）；`deny`（硬拦截） |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
 
 ---

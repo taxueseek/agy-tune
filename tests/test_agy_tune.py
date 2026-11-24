@@ -23,6 +23,7 @@ def call_hook(cmd: list[str], payload: str, env_extra: dict[str, str] | None = N
     env.pop("AGY_CONTEXT_GUARD_MAX_LINES", None)
     env.pop("AGY_CONTEXT_GUARD_MAX_BYTES", None)
     env.pop("AGY_CONTEXT_GUARD_CACHE_FILE", None)
+    env.pop("AGY_CONTEXT_GUARD_MODE", None)
     env["AGY_CONTEXT_GUARD_DEDUP_SEC"] = "0"
     if env_extra:
         env.update(env_extra)
@@ -62,24 +63,54 @@ class ContextGuardTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
-    def assertAllImpls(self, payload: dict | str, expected: str, env_extra: dict[str, str] | None = None) -> None:
+    def assertAllImpls(
+        self,
+        payload: dict | str,
+        expected: str,
+        env_extra: dict[str, str] | None = None,
+        expected_overwrite: dict | None = None,
+    ) -> None:
         raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         for label, cmd in self.targets:
             with self.subTest(impl=label):
                 res = call_hook(cmd, raw, env_extra=env_extra)
                 self.assertEqual(res.get("decision"), expected, msg=f"{label}: {res}")
+                if expected_overwrite is not None:
+                    self.assertEqual(res.get("overwrite"), expected_overwrite, msg=f"{label}: {res}")
 
     def test_small_and_large_unbounded(self) -> None:
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}}, "allow")
-        self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}}, "deny")
+        # Default clamp mode rewrites unbounded large file to lines 1-200 in-place
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}},
+            "allow",
+            expected_overwrite={"StartLine": 1, "EndLine": 200},
+        )
+        # Explicit deny mode preserves hard block
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}},
+            "deny",
+            env_extra={"AGY_CONTEXT_GUARD_MODE": "deny"},
+        )
 
     def test_span_and_invalid_ranges(self) -> None:
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 200}}}, "allow")
-        self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}}, "deny")
+        # Default clamp mode rewrites oversized 1-400 span to 1-200
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}},
+            "allow",
+            expected_overwrite={"StartLine": 1, "EndLine": 200},
+        )
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}},
+            "deny",
+            env_extra={"AGY_CONTEXT_GUARD_MODE": "deny"},
+        )
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 50, "EndLine": 10}}}, "deny")
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 0, "EndLine": 10}}}, "deny")
 
     def test_minified_and_binary(self) -> None:
+        # Minified single-line file must be hard denied even in default clamp mode
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.minified)}}}, "deny")
         # Ranged read on a minified single-line file must still enforce MAX_BYTES
         self.assertAllImpls(
@@ -93,9 +124,14 @@ class ContextGuardTests(unittest.TestCase):
             {"toolCall": {"name": "read_file", "args": {"Path": str(giant_l2), "StartLine": 2}}},
             "deny",
         )
-        # Small slice inside a >MAX_BYTES multi-line file should be allowed
+        # Normal >MAX_BYTES multi-line file: unbounded read clamps safely to 1-200; small slice allowed directly
         big_normal = self.tmp / "big_normal.txt"
         big_normal.write_text("\n".join(f"normal line {i:04d} " + ("a" * 80) for i in range(1, 501)) + "\n", encoding="utf-8")
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(big_normal)}}},
+            "allow",
+            expected_overwrite={"StartLine": 1, "EndLine": 200},
+        )
         self.assertAllImpls(
             {"toolCall": {"name": "read_file", "args": {"Path": str(big_normal), "StartLine": 1, "EndLine": 50}}},
             "allow",
@@ -104,23 +140,37 @@ class ContextGuardTests(unittest.TestCase):
 
     def test_deny_reasons_include_handoff_hint(self) -> None:
         cases = [
-            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}},
-            {"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}},
-            {"toolCall": {"name": "read_file", "args": {"Path": str(self.minified), "StartLine": 1, "EndLine": 1}}},
-            {"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 50, "EndLine": 10}}},
+            ({"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}}, {"AGY_CONTEXT_GUARD_MODE": "deny"}),
+            ({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}}, {"AGY_CONTEXT_GUARD_MODE": "deny"}),
+            ({"toolCall": {"name": "read_file", "args": {"Path": str(self.minified), "StartLine": 1, "EndLine": 1}}}, None),
+            ({"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 50, "EndLine": 10}}}, None),
         ]
-        for payload in cases:
+        for payload, env_extra in cases:
             raw = json.dumps(payload, ensure_ascii=False)
             for label, cmd in self.targets:
                 with self.subTest(impl=label, args=payload["toolCall"]["args"]):
-                    res = call_hook(cmd, raw)
+                    res = call_hook(cmd, raw, env_extra=env_extra)
                     self.assertEqual(res.get("decision"), "deny")
                     self.assertIn("Next:", res.get("reason", ""), msg=f"{label}: {res}")
 
     def test_cjk_env_and_fail_open(self) -> None:
-        self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.cjk)}}}, "deny")
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.cjk)}}},
+            "allow",
+            expected_overwrite={"StartLine": 1, "EndLine": 200},
+        )
         self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.cjk), "StartLine": 1, "EndLine": 100}}}, "allow")
-        self.assertAllImpls({"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}}, "deny", env_extra={"AGY_CONTEXT_GUARD_MAX_LINES": "50"})
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}},
+            "allow",
+            env_extra={"AGY_CONTEXT_GUARD_MAX_LINES": "50"},
+            expected_overwrite={"StartLine": 1, "EndLine": 50},
+        )
+        self.assertAllImpls(
+            {"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}},
+            "deny",
+            env_extra={"AGY_CONTEXT_GUARD_MAX_LINES": "50", "AGY_CONTEXT_GUARD_MODE": "deny"},
+        )
         self.assertAllImpls("", "allow")
         self.assertAllImpls("{broken json", "allow")
 
@@ -165,13 +215,15 @@ class ContextGuardTests(unittest.TestCase):
 
 
 class DoctorAndAuditTests(unittest.TestCase):
-    def test_doctor_detects_fake_disabled_mcp_and_dups(self) -> None:
+    def test_doctor_detects_fake_disabled_mcp_agents_skills_and_agent_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ghome = root / ".gemini"
+            ahome = root / ".agents"
             ws = root / "workspace"
             (ghome / "config").mkdir(parents=True)
-            (ghome / "skills" / "demo").mkdir(parents=True)
+            (ahome / "skills" / "shared-skill").mkdir(parents=True)
+            (ghome / "skills").mkdir(parents=True)
             (ghome / "config" / "skills" / "demo").mkdir(parents=True)
             (ghome / "antigravity-cli" / "crashes").mkdir(parents=True)
 
@@ -180,17 +232,22 @@ class DoctorAndAuditTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (ghome / "config" / "hooks.json").write_text(
-                '{"x":{"PreToolUse":[{"hooks":[{"command":"if false; then true; else printf \'{\\"decision\\":\\"ask\\"}\'; fi"}]}]}}',
+                '{"x":{"PreToolUse":[{"matcher":"*","hooks":[{"command":"if false; then true; else printf \'{\\"decision\\":\\"ask\\"}\'; fi"}]}]}}',
                 encoding="utf-8",
             )
-            skill_md = "---\nname: demo\ndescription: demo skill\n---\nbody\n"
-            (ghome / "skills" / "demo" / "SKILL.md").write_text(skill_md, encoding="utf-8")
-            (ghome / "config" / "skills" / "demo" / "SKILL.md").write_text(skill_md, encoding="utf-8")
+            shared_md = "---\nname: shared-skill\ndescription: " + ("very verbose detail " * 35) + "\n---\nbody\n"
+            (ahome / "skills" / "shared-skill" / "SKILL.md").write_text(shared_md, encoding="utf-8")
+            os.symlink(ahome / "skills" / "shared-skill", ghome / "skills" / "shared-skill")
+            (ghome / "config" / "skills" / "demo" / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: demo skill\n---\nbody\n",
+                encoding="utf-8",
+            )
             for i in range(6):
                 (ghome / "antigravity-cli" / "crashes" / f"crash_{i}.log").write_bytes(b"")
 
             env = os.environ.copy()
             env["AGY_HOME"] = str(ghome)
+            env["AGY_AGENTS_HOME"] = str(ahome)
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--json"],
                 capture_output=True, text=True, check=True, env=env,
@@ -201,6 +258,19 @@ class DoctorAndAuditTests(unittest.TestCase):
             self.assertIn("skills", cats)
             self.assertIn("hooks", cats)
             self.assertIn("state", cats)
+            self.assertEqual(report["prefix"]["unique_skills"], 2)
+            self.assertEqual(report["prefix"]["duplicate_skills"][0]["kind"], "symlink_same_target")
+            self.assertGreaterEqual(report["prefix"]["heavy_desc_count"], 1)
+            self.assertTrue(any("Wildcard PreToolUse matcher" in f["message"] for f in report["findings"]))
+
+            agent_proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--agent"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            compact = json.loads(agent_proc.stdout)
+            self.assertIn("metrics", compact)
+            self.assertIn("top_proposals", compact)
+            self.assertLess(len(agent_proc.stdout), len(proc.stdout))
 
     def test_audit_context_bloat_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -242,12 +312,14 @@ class ContractAndParityGateTests(unittest.TestCase):
 
         c_consts = {
             "MAX_LINES": int(re.search(r"#define\s+DEFAULT_MAX_LINES\s+(\d+)", c_src).group(1)),
+            "CLAMP_LINES": int(re.search(r"#define\s+DEFAULT_CLAMP_LINES\s+(\d+)", c_src).group(1)),
             "MAX_BYTES": int(re.search(r"#define\s+DEFAULT_MAX_BYTES\s+(\d+)", c_src).group(1)),
             "DEDUP_SEC": int(re.search(r"#define\s+DEFAULT_DEDUP_SEC\s+(\d+)", c_src).group(1)),
             "MAX_CACHE_ENTRIES": int(re.search(r"#define\s+MAX_CACHE_ENTRIES\s+(\d+)", c_src).group(1)),
         }
         py_consts = {
             "MAX_LINES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1)),
+            "CLAMP_LINES": int(re.search(r"CLAMP_LINES\s*=\s*min\(MAX_LINES,\s*(\d+)\)", py_src).group(1)),
             "MAX_BYTES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1)),
             "DEDUP_SEC": int(re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1)),
             "MAX_CACHE_ENTRIES": int(re.search(r"MAX_CACHE_ENTRIES\s*=\s*(\d+)", py_src).group(1)),
@@ -310,6 +382,7 @@ class ContractAndParityGateTests(unittest.TestCase):
             "AGY_CONTEXT_GUARD_MAX_LINES": re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1),
             "AGY_CONTEXT_GUARD_MAX_BYTES": re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1),
             "AGY_CONTEXT_GUARD_DEDUP_SEC": re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1),
+            "AGY_CONTEXT_GUARD_MODE": re.search(r'AGY_CONTEXT_GUARD_MODE",\s*"([a-z]+)"', py_src).group(1),
         }
         for env_name, val in expected_defaults.items():
             pattern = rf"\|\s*`{env_name}`\s*\|\s*`{val}`\s*\|"

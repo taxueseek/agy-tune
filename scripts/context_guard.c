@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #define DEFAULT_MAX_LINES 250
+#define DEFAULT_CLAMP_LINES 200
 #define DEFAULT_MAX_BYTES 32768
 #define DEFAULT_DEDUP_SEC 60
 #define MAX_CACHE_ENTRIES 64
@@ -220,6 +221,18 @@ static bool check_and_record_dedup(const char *session, const char *path, const 
 
 static void print_allow(void) {
     fputs("{\"decision\":\"allow\"}\n", stdout);
+}
+
+static void print_allow_overwrite_range(long start, long end) {
+    fprintf(stdout,
+            "{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n",
+            start, end);
+}
+
+static bool is_clamp_mode(void) {
+    const char *m = getenv("AGY_CONTEXT_GUARD_MODE");
+    if (!m || !*m) return true;
+    return strcmp(m, "deny") != 0;
 }
 
 static void print_json_escaped(const char *s) {
@@ -563,6 +576,8 @@ int main(void) {
     long max_lines = env_positive_long("AGY_CONTEXT_GUARD_MAX_LINES", DEFAULT_MAX_LINES);
     long max_bytes = env_positive_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEFAULT_MAX_BYTES);
     long dedup_sec = env_nonneg_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEFAULT_DEDUP_SEC);
+    long clamp_lines = (max_lines < DEFAULT_CLAMP_LINES) ? max_lines : DEFAULT_CLAMP_LINES;
+    bool clamp_mode = is_clamp_mode();
 
     long start = 0, end = 0;
     bool has_start = parse_opt_int(find_obj_key(args, "StartLine"), &start);
@@ -585,29 +600,35 @@ int main(void) {
             return 0;
         }
         long span = end - start + 1;
+        bool was_clamped = false;
+        long eff_end = end;
         if (span > max_lines) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap. "
-                     "Next: locate target lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                     span, start, end, bname, (long long)st.st_size, max_lines, bname);
-            print_deny(reason);
-            free(raw);
-            return 0;
+            if (!clamp_mode) {
+                snprintf(reason, sizeof(reason),
+                         "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap. "
+                         "Next: locate target lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                         span, start, end, bname, (long long)st.st_size, max_lines, bname);
+                print_deny(reason);
+                free(raw);
+                return 0;
+            }
+            eff_end = start + clamp_lines - 1;
+            was_clamped = true;
         }
         if ((long long)st.st_size > (long long)max_bytes) {
             bool bio_err = false;
-            long slice_bytes = range_bytes_up_to(path, start, end, max_bytes, &bio_err);
+            long slice_bytes = range_bytes_up_to(path, start, eff_end, max_bytes, &bio_err);
             if (!bio_err && slice_bytes > max_bytes) {
                 snprintf(reason, sizeof(reason),
                          "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
                          "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                         start, end, bname, max_bytes, slice_bytes, (long long)st.st_size);
+                         start, eff_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
                 print_deny(reason);
                 free(raw);
                 return 0;
             }
         }
-        if (check_and_record_dedup(session, path, bname, start, end,
+        if (check_and_record_dedup(session, path, bname, start, eff_end,
                                    (long long)st.st_mtime, (long long)st.st_size,
                                    dedup_sec, reason, sizeof(reason))) {
             print_deny(reason);
@@ -615,7 +636,11 @@ int main(void) {
             return 0;
         }
         free(raw);
-        print_allow();
+        if (was_clamped) {
+            print_allow_overwrite_range(start, eff_end);
+        } else {
+            print_allow();
+        }
         return 0;
     }
 
@@ -631,12 +656,36 @@ int main(void) {
     long effective_start = (has_start && start > 1) ? start : 1;
 
     if (effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
-        snprintf(reason, sizeof(reason),
-                 "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read). "
-                 "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                 bname, (long long)st.st_size, max_bytes, bname);
-        print_deny(reason);
+        if (!clamp_mode) {
+            snprintf(reason, sizeof(reason),
+                     "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read). "
+                     "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                     bname, (long long)st.st_size, max_bytes, bname);
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
+        long clamped_end = clamp_lines;
+        bool bio_err = false;
+        long slice_bytes = range_bytes_up_to(path, 1, clamped_end, max_bytes, &bio_err);
+        if (!bio_err && slice_bytes > max_bytes) {
+            snprintf(reason, sizeof(reason),
+                     "context-guard: lines 1-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
+                     "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                     clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
+        if (check_and_record_dedup(session, path, bname, 1, clamped_end,
+                                   (long long)st.st_mtime, (long long)st.st_size,
+                                   dedup_sec, reason, sizeof(reason))) {
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
         free(raw);
+        print_allow_overwrite_range(1, clamped_end);
         return 0;
     }
 
@@ -651,12 +700,38 @@ int main(void) {
 
     long remaining = lines - (effective_start - 1);
     if (remaining > max_lines) {
-        snprintf(reason, sizeof(reason),
-                 "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld). "
-                 "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                 bname, need_limit, (long long)st.st_size, max_lines, effective_start, bname);
-        print_deny(reason);
+        if (!clamp_mode) {
+            snprintf(reason, sizeof(reason),
+                     "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld). "
+                     "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
+                     bname, need_limit, (long long)st.st_size, max_lines, effective_start, bname);
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
+        long clamped_end = effective_start + clamp_lines - 1;
+        if ((long long)st.st_size > (long long)max_bytes) {
+            bool bio_err = false;
+            long slice_bytes = range_bytes_up_to(path, effective_start, clamped_end, max_bytes, &bio_err);
+            if (!bio_err && slice_bytes > max_bytes) {
+                snprintf(reason, sizeof(reason),
+                         "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
+                         "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                         effective_start, clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
+                print_deny(reason);
+                free(raw);
+                return 0;
+            }
+        }
+        if (check_and_record_dedup(session, path, bname, effective_start, clamped_end,
+                                   (long long)st.st_mtime, (long long)st.st_size,
+                                   dedup_sec, reason, sizeof(reason))) {
+            print_deny(reason);
+            free(raw);
+            return 0;
+        }
         free(raw);
+        print_allow_overwrite_range(effective_start, clamped_end);
         return 0;
     }
 

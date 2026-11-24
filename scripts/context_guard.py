@@ -16,8 +16,10 @@ import tempfile
 import time
 
 MAX_LINES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250"))
+CLAMP_LINES = min(MAX_LINES, 200)
 MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
 DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
+CLAMP_MODE = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
 MAX_CACHE_ENTRIES = 64
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
@@ -181,32 +183,39 @@ def evaluate(payload: dict) -> dict:
                 ),
             }
         span = end - start + 1
+        was_clamped = False
+        eff_end = end
         if span > MAX_LINES:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
-                    f"exceeding {MAX_LINES}-line cap. "
-                    f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-                ),
-            }
+            if not CLAMP_MODE:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
+                        f"exceeding {MAX_LINES}-line cap. "
+                        f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
+                    ),
+                }
+            eff_end = start + CLAMP_LINES - 1
+            was_clamped = True
         if size > MAX_BYTES:
             try:
-                slice_bytes = _range_bytes_up_to(path, start, end, MAX_BYTES)
+                slice_bytes = _range_bytes_up_to(path, start, eff_end, MAX_BYTES)
             except OSError:
                 slice_bytes = 0
             if slice_bytes > MAX_BYTES:
                 return {
                     "decision": "deny",
                     "reason": (
-                        f"context-guard: lines {start}-{end} of {bname} exceed {MAX_BYTES}-byte cap "
+                        f"context-guard: lines {start}-{eff_end} of {bname} exceed {MAX_BYTES}-byte cap "
                         f"({slice_bytes}+ bytes, file {size} bytes). "
                         "Next: read a narrower slice or inspect with rg / ByteOffset."
                     ),
                 }
-        dup = _check_and_record_dedup(session, path, start, end, mtime, size)
+        dup = _check_and_record_dedup(session, path, start, eff_end, mtime, size)
         if dup is not None:
             return dup
+        if was_clamped:
+            return {"decision": "allow", "overwrite": {"StartLine": start, "EndLine": eff_end}}
         return {"decision": "allow"}
 
     if start is not None and start < 1:
@@ -221,14 +230,30 @@ def evaluate(payload: dict) -> dict:
     effective_start = start if (start is not None and start > 1) else 1
     try:
         if effective_start == 1 and size > MAX_BYTES:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"context-guard: {bname} is {size} bytes "
-                    f"(>{MAX_BYTES}-byte cap for unbounded read). "
-                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-                ),
-            }
+            if not CLAMP_MODE:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"context-guard: {bname} is {size} bytes "
+                        f"(>{MAX_BYTES}-byte cap for unbounded read). "
+                        f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
+                    ),
+                }
+            clamped_end = CLAMP_LINES
+            slice_bytes = _range_bytes_up_to(path, 1, clamped_end, MAX_BYTES)
+            if slice_bytes > MAX_BYTES:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"context-guard: lines 1-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                        f"({slice_bytes}+ bytes, file {size} bytes). "
+                        "Next: read a narrower slice or inspect with rg / ByteOffset."
+                    ),
+                }
+            dup = _check_and_record_dedup(session, path, 1, clamped_end, mtime, size)
+            if dup is not None:
+                return dup
+            return {"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": clamped_end}}
         need_limit = effective_start - 1 + MAX_LINES
         lines = _count_lines(path, need_limit)
     except OSError:
@@ -236,14 +261,34 @@ def evaluate(payload: dict) -> dict:
 
     remaining = lines - (effective_start - 1)
     if remaining > MAX_LINES:
-        return {
-            "decision": "deny",
-            "reason": (
-                f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
-                f">{MAX_LINES} lines from line {effective_start}). "
-                f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-            ),
-        }
+        if not CLAMP_MODE:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
+                    f">{MAX_LINES} lines from line {effective_start}). "
+                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
+                ),
+            }
+        clamped_end = effective_start + CLAMP_LINES - 1
+        if size > MAX_BYTES:
+            try:
+                slice_bytes = _range_bytes_up_to(path, effective_start, clamped_end, MAX_BYTES)
+            except OSError:
+                slice_bytes = 0
+            if slice_bytes > MAX_BYTES:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"context-guard: lines {effective_start}-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                        f"({slice_bytes}+ bytes, file {size} bytes). "
+                        "Next: read a narrower slice or inspect with rg / ByteOffset."
+                    ),
+                }
+        dup = _check_and_record_dedup(session, path, effective_start, clamped_end, mtime, size)
+        if dup is not None:
+            return dup
+        return {"decision": "allow", "overwrite": {"StartLine": effective_start, "EndLine": clamped_end}}
 
     effective_end = max(effective_start, lines)
     if effective_start > 1 and size > MAX_BYTES:

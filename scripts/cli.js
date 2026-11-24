@@ -109,7 +109,7 @@ function printHelp() {
 Usage:
   npx -y agy-tune install           Install/update plugin, build native C guard, and enable
   npx -y agy-tune uninstall         Disable and remove the plugin
-  npx -y agy-tune doctor [args]     Run environment diagnostics (doctor.py)
+  npx -y agy-tune doctor [args]     Run environment diagnostics (supports --json / --agent)
   npx -y agy-tune audit [args]      Audit historical session bloat (audit_context_bloat.py)
   npx -y agy-tune --version         Print version
   npx -y agy-tune --help            Show this help
