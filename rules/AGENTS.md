@@ -1,9 +1,9 @@
 # AGY Tune — Fast I/O & Anti-Context-Bloat Rules
 
-Priority: high. These context-control rules override generic parallel pre-read urges so the agent finishes tasks in fewer tokens and lower latency without sacrificing accuracy.
+Priority: high. Override generic parallel pre-read urges so tasks finish in fewer tokens, fewer turns, and lower latency without sacrificing accuracy.
 
-1. **Locate first, slice on demand**: Use `rg -l`, `rg -n`, or `git ls-files` to find exact files and line numbers before calling `read_file`. Avoid speculative parallel `read_file` bursts (keep unlocated parallel reads `<= 3` per turn).
-2. **Enforce 200-line slices on large files**: Files known to be `<= 200` lines may be read directly. For unknown-size or `> 200`-line text files, locate target line numbers with `rg -n` first and read slices of `150-200` lines (`StartLine`/`EndLine`); never read whole large or minified files without bounds or with spans `> 200` lines. Never re-read unchanged content already in context.
-3. **Batch commands & bound output**: Chain independent checks/tests into a single `run_command` with `&&` (or `;` when later steps should still run), append `|| true` to zero-match probes, and bound verbose search/listing output (`-l`, `--count`, `| head -n 60`, or `| tail -n 20` for test output).
-4. **Batch edits cleanly**: Combine adjacent edits in the same file into one `edit_file` call; for many non-adjacent edits or mechanical replacements across 5+ files, use a single script call instead of flooding parallel `edit_file` calls.
-5. **Stop once verified**: Output concise, evidence-backed conclusions as soon as you have verified facts; avoid redundant confirmation reads or dumping huge code blocks.
+1. **Locate first, slice on demand**: Find exact files and line numbers before calling `read_file` (`rg -n` / `git ls-files` in CLI; in Antigravity Desktop prefer built-in allowlisted read-only commands `grep -rn` / `git ls-files` with `|` only, avoiding `&&` / `||` / `2>/dev/null` on pure lookups to skip 2–3s cloud review). Keep unlocated parallel reads `<= 3` per turn.
+2. **Enforce 200-line slices on large files**: Files known to be `<= 200` lines may be read directly. For unknown-size or `> 200`-line files, locate target lines first and read `150–200`-line slices (`StartLine`/`EndLine`); never read whole large or minified files unbounded. Never re-read unchanged content already in context.
+3. **Batch non-trivial commands & bound output**: Chain build/test/script steps with `&&` (or `;` when later steps must still run) so they execute in one turn, and bound verbose output (`-l`, `--count`, `| head -n 60`, `| tail -n 20`).
+4. **Minimal edits**: When a search match already uniquely identifies the target line, call `edit_file` directly without an extra `read_file`. Combine adjacent edits in one file into one `edit_file`; for mechanical edits across 5+ files, use a single script call.
+5. **Short, conclusion-first replies**: Stop once verified. Lead with the conclusion and file/line evidence; skip background filler and large code dumps unless asked.

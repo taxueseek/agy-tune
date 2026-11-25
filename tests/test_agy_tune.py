@@ -364,6 +364,7 @@ class ContractAndParityGateTests(unittest.TestCase):
             "MAX_BYTES": int(re.search(r"#define\s+DEFAULT_MAX_BYTES\s+(\d+)", c_src).group(1)),
             "DEDUP_SEC": int(re.search(r"#define\s+DEFAULT_DEDUP_SEC\s+(\d+)", c_src).group(1)),
             "MAX_CACHE_ENTRIES": int(re.search(r"#define\s+MAX_CACHE_ENTRIES\s+(\d+)", c_src).group(1)),
+            "EVENT_LOG_MAX_BYTES": int(re.search(r"#define\s+EVENT_LOG_MAX_BYTES\s+(\d+)", c_src).group(1)),
         }
         py_consts = {
             "MAX_LINES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1)),
@@ -371,6 +372,7 @@ class ContractAndParityGateTests(unittest.TestCase):
             "MAX_BYTES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1)),
             "DEDUP_SEC": int(re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1)),
             "MAX_CACHE_ENTRIES": int(re.search(r"MAX_CACHE_ENTRIES\s*=\s*(\d+)", py_src).group(1)),
+            "EVENT_LOG_MAX_BYTES": int(re.search(r"EVENT_LOG_MAX_BYTES\s*=\s*(\d+)", py_src).group(1)),
         }
         self.assertEqual(c_consts, py_consts)
 
@@ -394,6 +396,7 @@ class ContractAndParityGateTests(unittest.TestCase):
         plugin_meta = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         pkg_meta = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["version"], pkg_meta["version"])
+        self.assertTrue(plugin_meta.get("suggestedPrompts"), msg="plugin.json missing suggestedPrompts")
 
         cli_src = (SCRIPTS / "cli.js").read_text(encoding="utf-8")
         copy_block = re.search(r"const COPY_ITEMS\s*=\s*\[(.*?)\];", cli_src, re.S).group(1)
@@ -412,8 +415,10 @@ class ContractAndParityGateTests(unittest.TestCase):
             "scripts/build-native.sh",
             "scripts/context_guard.c",
             "scripts/context_guard.py",
+            "scripts/control.py",
             "scripts/doctor.py",
             "scripts/audit_context_bloat.py",
+            "scripts/smoke.sh",
         ):
             self.assertIn(required, pkg_files)
 
@@ -422,7 +427,7 @@ class ContractAndParityGateTests(unittest.TestCase):
         help_text = re.search(r"function printHelp\(\)\s*\{(.*?)\n\}", cli_src, re.S).group(1)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-        for subcmd in ("install", "uninstall", "doctor", "audit", "--version", "--help"):
+        for subcmd in ("install", "uninstall", "status", "pause", "resume", "doctor", "audit", "--version", "--help"):
             self.assertIn(subcmd, help_text, msg=f"printHelp() missing subcmd {subcmd}")
 
         py_src = PY_GUARD.read_text(encoding="utf-8")
@@ -441,6 +446,110 @@ class ContractAndParityGateTests(unittest.TestCase):
         skill_bytes = (ROOT / "skills" / "agy-tune" / "SKILL.md").stat().st_size
         self.assertLessEqual(rules_bytes, 1800, msg=f"rules/AGENTS.md bloated to {rules_bytes}B (cap 1800B)")
         self.assertLessEqual(skill_bytes, 3600, msg=f"skills/agy-tune/SKILL.md bloated to {skill_bytes}B (cap 3600B)")
+
+
+class ControlPlaneAndParityTests(unittest.TestCase):
+    def _run_guard(self, cmd: list[str], payload: dict, env: dict[str, str]) -> dict:
+        proc = subprocess.run(
+            cmd, input=json.dumps(payload), capture_output=True, text=True, check=True, env=env
+        )
+        return json.loads(proc.stdout)
+
+    def test_pause_resume_status_and_event_rotation_parity(self) -> None:
+        run_py = ROOT / "skills" / "agy-tune" / "scripts" / "run.py"
+        impls: list[tuple[str, list[str]]] = [("python", [sys.executable, str(PY_GUARD)])]
+        if NATIVE_BIN.is_file():
+            impls.append(("native", [str(NATIVE_BIN)]))
+
+        for label, cmd in impls:
+            with self.subTest(impl=label), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp)
+                sdir = tdir / "state"
+                big = tdir / "big.txt"
+                big.write_text("".join(f"line {i}\n" for i in range(1, 320)), encoding="utf-8")
+                small = tdir / "small.txt"
+                small.write_text("hello\nworld\n", encoding="utf-8")
+
+                env = os.environ.copy()
+                env["AGY_CONTEXT_GUARD_DATA_DIR"] = str(sdir)
+                env["ANTIGRAVITY_CONVERSATION_ID"] = "conv-antigravity-env"
+
+                # 1. allow fast-path writes zero event logs
+                res_allow = self._run_guard(
+                    cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(small)}}}, env
+                )
+                self.assertEqual(res_allow["decision"], "allow")
+                self.assertFalse((sdir / "events.jsonl").exists())
+
+                # 2. clamp records event and status reports it via self-locating run.py
+                res_clamp = self._run_guard(
+                    cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(big)}}}, env
+                )
+                self.assertEqual(res_clamp.get("overwrite"), {"StartLine": 1, "EndLine": 200})
+
+                st_proc = subprocess.run(
+                    [sys.executable, str(run_py), "status", "--json"],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                st_data = json.loads(st_proc.stdout)
+                self.assertEqual(st_data["state"], "active")
+                self.assertEqual(st_data["event_counts"]["clamp"], 1)
+
+                # 3. duplicate read in same ANTIGRAVITY_CONVERSATION_ID is denied and logged
+                res_dup = self._run_guard(
+                    cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(big)}}}, env
+                )
+                self.assertEqual(res_dup["decision"], "deny")
+                self.assertIn("duplicate read", res_dup["reason"])
+
+                # 4. pause bypasses guard instantly without writing new events
+                subprocess.run([sys.executable, str(run_py), "pause"], capture_output=True, check=True, env=env)
+                res_paused = self._run_guard(
+                    cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(big)}}}, env
+                )
+                self.assertEqual(res_paused, {"decision": "allow"})
+
+                # 5. resume restores guard and >256KB events.jsonl rotates cleanly
+                subprocess.run([sys.executable, str(run_py), "resume"], capture_output=True, check=True, env=env)
+                (sdir / "events.jsonl").write_text("x" * 262200 + "\n", encoding="utf-8")
+                res_after = self._run_guard(
+                    cmd,
+                    {"toolCall": {"name": "read_file", "args": {"Path": str(big), "StartLine": 5, "EndLine": 2}}},
+                    env,
+                )
+                self.assertEqual(res_after["decision"], "deny")
+                self.assertTrue((sdir / "events.previous.jsonl").is_file())
+                self.assertLess((sdir / "events.jsonl").stat().st_size, 2048)
+
+    def test_audit_trend_and_saved_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ghome = Path(tmp)
+            for idx, (day, ctx_tok) in enumerate((("2026-11-10", 100000), ("2026-11-20", 50000)), 1):
+                log_dir = ghome / "antigravity-cli" / "brain" / f"sess-{idx}" / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True)
+                lines = [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": f"{day}T10:00:00Z",
+                        "input_tokens": ctx_tok,
+                        "cache_read_tokens": 0,
+                        "tool_calls": [{"name": "edit_file", "args": {"Path": "/tmp/a.py"}}],
+                    },
+                    {"type": "GENERIC", "created_at": f"{day}T10:00:01Z", "content": "ok"},
+                ]
+                (log_dir / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["AGY_HOME"] = str(ghome)
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "audit_context_bloat.py"), "--since", "2026-11-01", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            summary = json.loads(proc.stdout)
+            self.assertIsNotNone(summary["trend"])
+            self.assertEqual(summary["trend"]["earlier_first_edit_median"], 100000)
+            self.assertEqual(summary["trend"]["recent_first_edit_median"], 50000)
+            self.assertEqual(summary["trend"]["delta_pct"], -50.0)
 
 
 if __name__ == "__main__":

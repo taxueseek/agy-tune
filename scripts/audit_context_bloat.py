@@ -187,6 +187,24 @@ def main() -> int:
     ctxs = sorted(r["first_edit_ctx"] for r in coding)
     first_turns = sorted(r["first_turn_ctx"] for r in rows if r["first_turn_ctx"] > 0)
 
+    # Trend comparison: split chronologically ordered coding sessions into earlier vs recent half
+    coding_chrono = sorted(coding, key=lambda x: (x["date"], x["conv_id"]))
+    trend: dict[str, object] | None = None
+    if len(coding_chrono) >= 2:
+        mid = len(coding_chrono) // 2
+        early_ctxs = sorted(r["first_edit_ctx"] for r in coding_chrono[:mid])
+        recent_ctxs = sorted(r["first_edit_ctx"] for r in coding_chrono[mid:])
+        early_med = early_ctxs[len(early_ctxs) // 2]
+        recent_med = recent_ctxs[len(recent_ctxs) // 2]
+        delta_pct = round((recent_med - early_med) * 100.0 / early_med, 1) if early_med else 0.0
+        trend = {
+            "earlier_sessions": len(early_ctxs),
+            "recent_sessions": len(recent_ctxs),
+            "earlier_first_edit_median": early_med,
+            "recent_first_edit_median": recent_med,
+            "delta_pct": delta_pct,
+        }
+
     agg_tool_chars: dict[str, int] = {k: 0 for k in (*TRACKED_TOOLS, "other")}
     for r in rows:
         for k, v in r["tool_output_chars"].items():
@@ -197,6 +215,11 @@ def main() -> int:
         for k, v in agg_tool_chars.items()
     }
 
+    guard_clamps = sum(r["guard_clamps"] for r in rows)
+    guard_denies = sum(r["guard_denies"] for r in rows)
+    # Conservative savings estimate: ~2.5k tokens per clamped/denied oversized or duplicate read
+    est_guard_saved_tokens = (guard_clamps + guard_denies) * 2500
+
     summary = {
         "since": args.since,
         "total_sessions": len(rows),
@@ -205,15 +228,17 @@ def main() -> int:
         "first_edit_ctx_avg": int(sum(ctxs) / len(ctxs)) if ctxs else 0,
         "first_edit_ctx_median": ctxs[len(ctxs) // 2] if ctxs else 0,
         "first_edit_ctx_p90": ctxs[min(len(ctxs) - 1, int(len(ctxs) * 0.9))] if ctxs else 0,
+        "trend": trend,
         "parallel_gt3_sessions": sum(1 for r in coding if r["max_par_reads"] > 3),
         "unbounded_gt200_reads": sum(r["unb_text_gt200"] for r in rows),
         "oversized_gt250_slices": sum(r["oversized_span_gt250"] for r in rows),
         "work_efficiently_reminders": sum(r["reminders"] for r in rows),
         "total_cmds": sum(r["total_cmds"] for r in rows),
         "unthrottled_cmds": sum(r["unthrottled_cmds"] for r in rows),
-        "guard_denies": sum(r["guard_denies"] for r in rows),
-        "guard_clamps": sum(r["guard_clamps"] for r in rows),
+        "guard_denies": guard_denies,
+        "guard_clamps": guard_clamps,
         "guard_retries": sum(r["guard_retries"] for r in rows),
+        "est_guard_saved_tokens": est_guard_saved_tokens,
         "tool_output_chars": agg_tool_chars,
         "tool_output_share_pct": tool_share_pct,
         "top_sessions": sorted(coding, key=lambda x: x["first_edit_ctx"], reverse=True)[: args.top],
@@ -235,7 +260,9 @@ def main() -> int:
                 "guard_denies": summary["guard_denies"],
                 "guard_clamps": summary["guard_clamps"],
                 "guard_retries": summary["guard_retries"],
+                "est_guard_saved_tokens": summary["est_guard_saved_tokens"],
             },
+            "trend": summary["trend"],
             "tool_output_share_pct": tool_share_pct,
             "top_sessions": [
                 {
@@ -280,8 +307,16 @@ def main() -> int:
     )
     print(
         f"  context-guard hits: clamps={summary['guard_clamps']}, "
-        f"denies={summary['guard_denies']}, same-file retries={summary['guard_retries']}"
+        f"denies={summary['guard_denies']}, same-file retries={summary['guard_retries']}, "
+        f"est saved≈{summary['est_guard_saved_tokens']/1000:.1f}k tokens"
     )
+    if summary["trend"]:
+        t = summary["trend"]
+        print(
+            f"  Period trend (first-edit median): earlier({t['earlier_sessions']})="
+            f"{t['earlier_first_edit_median']/1000:.1f}k -> recent({t['recent_sessions']})="
+            f"{t['recent_first_edit_median']/1000:.1f}k ({t['delta_pct']:+.1f}%)"
+        )
     if total_out_chars:
         share_str = ", ".join(
             f"{k}={tool_share_pct[k]}%"

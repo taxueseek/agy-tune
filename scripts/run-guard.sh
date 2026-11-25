@@ -20,8 +20,11 @@ if [ -x "$PLUGIN_DIR/bin/context-guard" ]; then
   exec "$PLUGIN_DIR/bin/context-guard"
 fi
 
-if command -v python3 >/dev/null 2>&1; then
-  exec python3 "$SCRIPT_DIR/context_guard.py"
-fi
+# Probe common Python 3 locations explicitly for restricted desktop PATHs
+for py in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  if command -v "$py" >/dev/null 2>&1; then
+    exec "$py" "$SCRIPT_DIR/context_guard.py"
+  fi
+done
 
 printf '{"decision":"allow"}\n'

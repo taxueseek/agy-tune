@@ -15,12 +15,18 @@ import sys
 import tempfile
 import time
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 MAX_LINES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250"))
 CLAMP_LINES = min(MAX_LINES, 200)
 MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
 DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
 CLAMP_MODE = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
 MAX_CACHE_ENTRIES = 64
+EVENT_LOG_MAX_BYTES = 262144
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
     ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
@@ -73,8 +79,56 @@ def _extract_session_key(payload: dict) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return _sanitize_session_key(val)
-    env_v = os.environ.get("AGY_CONTEXT_GUARD_SESSION_ID") or os.environ.get("AGY_SESSION_ID")
+    env_v = (
+        os.environ.get("AGY_CONTEXT_GUARD_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("AGY_SESSION_ID")
+    )
     return _sanitize_session_key(env_v)
+
+
+def _state_dir(create: bool = False) -> str:
+    override = os.environ.get("AGY_CONTEXT_GUARD_DATA_DIR", "").strip()
+    if override:
+        base = override
+    else:
+        plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+        if plugin_data:
+            base = plugin_data
+        else:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            base = os.path.join(tempfile.gettempdir(), f"agy-tune-data-{uid}")
+    if create:
+        try:
+            os.makedirs(base, exist_ok=True)
+        except OSError:
+            pass
+    return base
+
+
+def _is_paused() -> bool:
+    return os.path.exists(os.path.join(_state_dir(create=False), "paused"))
+
+
+def _record_event(action: str, bname: str, start: int, end: int, reason: str) -> None:
+    try:
+        sdir = _state_dir(create=True)
+        log_path = os.path.join(sdir, "events.jsonl")
+        if os.path.isfile(log_path) and os.path.getsize(log_path) >= EVENT_LOG_MAX_BYTES:
+            prev_path = os.path.join(sdir, "events.previous.jsonl")
+            os.replace(log_path, prev_path)
+        entry = {
+            "ts": int(time.time()),
+            "action": action,
+            "file": bname,
+            "start": start,
+            "end": end,
+            "reason": reason[:240],
+        }
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
 
 
 def _cache_path() -> str:
@@ -82,79 +136,105 @@ def _cache_path() -> str:
     if override:
         return override
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
-    if plugin_data:
-        try:
-            os.makedirs(plugin_data, exist_ok=True)
-        except OSError:
-            pass
-        return os.path.join(plugin_data, f"read-cache-{uid}.tsv")
-    return os.path.join(tempfile.gettempdir(), f"agy-tune-read-cache-{uid}.tsv")
+    return os.path.join(_state_dir(create=True), f"read-cache-{uid}.tsv")
 
 
 def _check_and_record_dedup(session: str, path: str, start: int, end: int, mtime: int, size: int) -> dict | None:
     if DEDUP_SEC <= 0:
         return None
     cpath = _cache_path()
-    now = int(time.time())
-    kept: list[tuple[int, str, int, int, int, int, str]] = []
-    dup_age: int | None = None
-    dup_start = 0
-    dup_end = 0
+    lock_fh = None
+    if fcntl is not None:
+        try:
+            lock_fh = open(f"{cpath}.lock", "a+b")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_fh is not None:
+                lock_fh.close()
+            return None
+        except OSError:
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
 
     try:
-        if os.path.isfile(cpath):
-            with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
-                for raw in fh:
-                    parts = raw.rstrip("\r\n").split("\t", 6)
-                    if len(parts) != 7:
-                        continue
-                    try:
-                        ts = int(parts[0])
-                        sess = parts[1]
-                        s, e, mt, sz = (int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]))
-                    except ValueError:
-                        continue
-                    p = parts[6]
-                    age = now - ts
-                    if age < 0 or age > DEDUP_SEC:
-                        continue
-                    kept.append((ts, sess, s, e, mt, sz, p))
-                    if sess == session and p == path and mt == mtime and sz == size and start >= s and end <= e:
-                        if dup_age is None or age < dup_age:
-                            dup_age = age
-                            dup_start = s
-                            dup_end = e
-    except OSError:
-        return None
+        now = int(time.time())
+        kept: list[tuple[int, str, int, int, int, int, str]] = []
+        dup_age: int | None = None
+        dup_start = 0
+        dup_end = 0
 
-    if dup_age is not None:
-        bname = os.path.basename(path)
-        return {
-            "decision": "deny",
-            "reason": (
+        try:
+            if os.path.isfile(cpath):
+                with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
+                    for raw in fh:
+                        parts = raw.rstrip("\r\n").split("\t", 6)
+                        if len(parts) != 7:
+                            continue
+                        try:
+                            ts = int(parts[0])
+                            sess = parts[1]
+                            s, e, mt, sz = (int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]))
+                        except ValueError:
+                            continue
+                        p = parts[6]
+                        age = now - ts
+                        if age < 0 or age > DEDUP_SEC:
+                            continue
+                        kept.append((ts, sess, s, e, mt, sz, p))
+                        if sess == session and p == path and mt == mtime and sz == size and start >= s and end <= e:
+                            if dup_age is None or age < dup_age:
+                                dup_age = age
+                                dup_start = s
+                                dup_end = e
+        except OSError:
+            return None
+
+        if dup_age is not None:
+            bname = os.path.basename(path)
+            reason = (
                 f"context-guard: duplicate read of {bname} lines {start}-{end} "
                 f"(unchanged, already covered by lines {dup_start}-{dup_end} read {dup_age}s ago within {DEDUP_SEC}s window). "
                 "Next: reuse content in context, edit the file, or read a different line range."
-            ),
-        }
+            )
+            _record_event("dedup", bname, start, end, reason)
+            return {"decision": "deny", "reason": reason}
 
-    kept.append((now, session, start, end, mtime, size, path))
-    if len(kept) > MAX_CACHE_ENTRIES:
-        kept = kept[-MAX_CACHE_ENTRIES:]
+        kept.append((now, session, start, end, mtime, size, path))
+        if len(kept) > MAX_CACHE_ENTRIES:
+            kept = kept[-MAX_CACHE_ENTRIES:]
 
-    try:
-        tmp = f"{cpath}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            for ts, sess, s, e, mt, sz, p in kept:
-                fh.write(f"{ts}\t{sess}\t{s}\t{e}\t{mt}\t{sz}\t{p}\n")
-        os.replace(tmp, cpath)
-    except OSError:
-        pass
-    return None
+        try:
+            tmp = f"{cpath}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for ts, sess, s, e, mt, sz, p in kept:
+                    fh.write(f"{ts}\t{sess}\t{s}\t{e}\t{mt}\t{sz}\t{p}\n")
+            os.replace(tmp, cpath)
+        except OSError:
+            pass
+        return None
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
+
+
+def _deny(bname: str, start: int, end: int, reason: str) -> dict:
+    _record_event("deny", bname, start, end, reason)
+    return {"decision": "deny", "reason": reason}
+
+
+def _clamp(bname: str, start: int, end: int, orig_end: int) -> dict:
+    _record_event("clamp", bname, start, end, f"clamped to {start}-{end} (requested end={orig_end})")
+    return {"decision": "allow", "overwrite": {"StartLine": start, "EndLine": end}}
 
 
 def evaluate(payload: dict) -> dict:
+    if _is_paused():
+        return {"decision": "allow"}
     tool_call = payload.get("toolCall") or {}
     if tool_call.get("name") != "read_file":
         return {"decision": "allow"}
@@ -182,26 +262,22 @@ def evaluate(payload: dict) -> dict:
 
     if start is not None and end is not None:
         if start < 1 or end < start:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"context-guard: invalid line range ({start}-{end}) for {bname}. "
-                    "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice)."
-                ),
-            }
+            return _deny(
+                bname, start, end,
+                f"context-guard: invalid line range ({start}-{end}) for {bname}. "
+                "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice).",
+            )
         span = end - start + 1
         was_clamped = False
         eff_end = end
         if span > MAX_LINES:
             if not CLAMP_MODE:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
-                        f"exceeding {MAX_LINES}-line cap. "
-                        f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-                    ),
-                }
+                return _deny(
+                    bname, start, end,
+                    f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
+                    f"exceeding {MAX_LINES}-line cap. "
+                    f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+                )
             eff_end = start + CLAMP_LINES - 1
             was_clamped = True
         if size > MAX_BYTES:
@@ -210,57 +286,49 @@ def evaluate(payload: dict) -> dict:
             except OSError:
                 slice_bytes = 0
             if slice_bytes > MAX_BYTES:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"context-guard: lines {start}-{eff_end} of {bname} exceed {MAX_BYTES}-byte cap "
-                        f"({slice_bytes}+ bytes, file {size} bytes). "
-                        "Next: read a narrower slice or inspect with rg / ByteOffset."
-                    ),
-                }
+                return _deny(
+                    bname, start, eff_end,
+                    f"context-guard: lines {start}-{eff_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                    f"({slice_bytes}+ bytes, file {size} bytes). "
+                    "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                )
         dup = _check_and_record_dedup(session, path, start, eff_end, mtime, size)
         if dup is not None:
             return dup
         if was_clamped:
-            return {"decision": "allow", "overwrite": {"StartLine": start, "EndLine": eff_end}}
+            return _clamp(bname, start, eff_end, end)
         return {"decision": "allow"}
 
     if start is not None and start < 1:
-        return {
-            "decision": "deny",
-            "reason": (
-                f"context-guard: invalid StartLine ({start}) for {bname}. "
-                "Next: use 1-based line numbers."
-            ),
-        }
+        return _deny(
+            bname, start, 0,
+            f"context-guard: invalid StartLine ({start}) for {bname}. "
+            "Next: use 1-based line numbers.",
+        )
 
     effective_start = start if (start is not None and start > 1) else 1
     try:
         if effective_start == 1 and size > MAX_BYTES:
             if not CLAMP_MODE:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"context-guard: {bname} is {size} bytes "
-                        f"(>{MAX_BYTES}-byte cap for unbounded read). "
-                        f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-                    ),
-                }
+                return _deny(
+                    bname, 1, 0,
+                    f"context-guard: {bname} is {size} bytes "
+                    f"(>{MAX_BYTES}-byte cap for unbounded read). "
+                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+                )
             clamped_end = CLAMP_LINES
             slice_bytes = _range_bytes_up_to(path, 1, clamped_end, MAX_BYTES)
             if slice_bytes > MAX_BYTES:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"context-guard: lines 1-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
-                        f"({slice_bytes}+ bytes, file {size} bytes). "
-                        "Next: read a narrower slice or inspect with rg / ByteOffset."
-                    ),
-                }
+                return _deny(
+                    bname, 1, clamped_end,
+                    f"context-guard: lines 1-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                    f"({slice_bytes}+ bytes, file {size} bytes). "
+                    "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                )
             dup = _check_and_record_dedup(session, path, 1, clamped_end, mtime, size)
             if dup is not None:
                 return dup
-            return {"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": clamped_end}}
+            return _clamp(bname, 1, clamped_end, 0)
         need_limit = effective_start - 1 + MAX_LINES
         lines = _count_lines(path, need_limit)
     except OSError:
@@ -269,14 +337,12 @@ def evaluate(payload: dict) -> dict:
     remaining = lines - (effective_start - 1)
     if remaining > MAX_LINES:
         if not CLAMP_MODE:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
-                    f">{MAX_LINES} lines from line {effective_start}). "
-                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines)."
-                ),
-            }
+            return _deny(
+                bname, effective_start, 0,
+                f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
+                f">{MAX_LINES} lines from line {effective_start}). "
+                f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+            )
         clamped_end = effective_start + CLAMP_LINES - 1
         if size > MAX_BYTES:
             try:
@@ -284,18 +350,16 @@ def evaluate(payload: dict) -> dict:
             except OSError:
                 slice_bytes = 0
             if slice_bytes > MAX_BYTES:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"context-guard: lines {effective_start}-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
-                        f"({slice_bytes}+ bytes, file {size} bytes). "
-                        "Next: read a narrower slice or inspect with rg / ByteOffset."
-                    ),
-                }
+                return _deny(
+                    bname, effective_start, clamped_end,
+                    f"context-guard: lines {effective_start}-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                    f"({slice_bytes}+ bytes, file {size} bytes). "
+                    "Next: read a narrower slice or inspect with rg / ByteOffset.",
+                )
         dup = _check_and_record_dedup(session, path, effective_start, clamped_end, mtime, size)
         if dup is not None:
             return dup
-        return {"decision": "allow", "overwrite": {"StartLine": effective_start, "EndLine": clamped_end}}
+        return _clamp(bname, effective_start, clamped_end, lines)
 
     effective_end = max(effective_start, lines)
     if effective_start > 1 and size > MAX_BYTES:
@@ -304,14 +368,12 @@ def evaluate(payload: dict) -> dict:
         except OSError:
             slice_bytes = 0
         if slice_bytes > MAX_BYTES:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"context-guard: lines {effective_start}-{effective_end} of {bname} exceed {MAX_BYTES}-byte cap "
-                    f"({slice_bytes}+ bytes, file {size} bytes). "
-                    "Next: read a narrower slice or inspect with rg / ByteOffset."
-                ),
-            }
+            return _deny(
+                bname, effective_start, effective_end,
+                f"context-guard: lines {effective_start}-{effective_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                f"({slice_bytes}+ bytes, file {size} bytes). "
+                "Next: read a narrower slice or inspect with rg / ByteOffset.",
+            )
 
     dup = _check_and_record_dedup(session, path, effective_start, effective_end, mtime, size)
     if dup is not None:

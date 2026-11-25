@@ -1,8 +1,8 @@
 {
   "name": "agy-tune",
   "displayName": "AGY Tune",
-  "version": "1.4.0",
-  "description": "Antigravity CLI performance & token optimizer: anti-context-bloat rules, native C/Python read_file guard hook, and built-in environment diagnostics & optimization skill.",
+  "version": "1.5.0",
+  "description": "Antigravity performance & token optimizer: anti-context-bloat rules (CLI + Desktop), ~4.5ms native C/Python read_file guard with instant pause/status, and built-in environment diagnostics.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "taxueseek",
@@ -12,5 +12,10 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/taxueseek/agy-tune"
-  }
+  },
+  "suggestedPrompts": [
+    "用 agy-tune 检查并优化我当前的 Antigravity 环境",
+    "查看 agy-tune 守卫运行状态与最近拦截记录",
+    "审计最近 7 天的会话上下文膨胀与工具输出占比"
+  ]
 }

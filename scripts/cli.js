@@ -65,7 +65,13 @@ function cmdInstall() {
     }
   }
 
-  for (const sh of ["scripts/run-guard.sh", "scripts/build-native.sh", "scripts/cli.js"]) {
+  for (const sh of [
+    "scripts/run-guard.sh",
+    "scripts/build-native.sh",
+    "scripts/cli.js",
+    "scripts/smoke.sh",
+    "skills/agy-tune/scripts/run.py",
+  ]) {
     const p = path.join(targetDir, sh);
     if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
   }
@@ -104,11 +110,14 @@ function cmdPythonScript(scriptName, extraArgs) {
 }
 
 function printHelp() {
-  console.log(`agy-tune v${pkg.version} — Antigravity CLI performance & token optimizer
+  console.log(`agy-tune v${pkg.version} — Antigravity performance & token optimizer
 
 Usage:
   npx -y agy-tune install           Install/update plugin, build native C guard, and enable
   npx -y agy-tune uninstall         Disable and remove the plugin
+  npx -y agy-tune status [args]     Show guard runtime mode, pause state, and recent events
+  npx -y agy-tune pause             Temporarily pause context-guard without restarting
+  npx -y agy-tune resume            Resume context-guard
   npx -y agy-tune doctor [args]     Run environment diagnostics (supports --json / --agent)
   npx -y agy-tune audit [args]      Audit historical session bloat (supports --json / --agent)
   npx -y agy-tune --version         Print version
@@ -125,6 +134,11 @@ switch (subcmd) {
     break;
   case "uninstall":
     cmdUninstall();
+    break;
+  case "status":
+  case "pause":
+  case "resume":
+    cmdPythonScript("control.py", [subcmd, ...rest]);
     break;
   case "doctor":
     cmdPythonScript("doctor.py", rest);

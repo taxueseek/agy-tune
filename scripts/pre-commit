@@ -14,8 +14,10 @@ fi
 
 python3 -m py_compile \
   scripts/context_guard.py \
+  scripts/control.py \
   scripts/doctor.py \
   scripts/audit_context_bloat.py \
+  skills/agy-tune/scripts/run.py \
   tests/test_agy_tune.py
 
 if command -v node >/dev/null 2>&1; then
@@ -23,3 +25,4 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 python3 -m unittest tests/test_agy_tune.py -v
+sh ./scripts/smoke.sh

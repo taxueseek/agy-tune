@@ -6,13 +6,18 @@
  * trigger context bloat. Fails open on parse/IO errors or binary/media files.
  */
 
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
+
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,6 +27,7 @@
 #define DEFAULT_MAX_BYTES 32768
 #define DEFAULT_DEDUP_SEC 60
 #define MAX_CACHE_ENTRIES 64
+#define EVENT_LOG_MAX_BYTES 262144
 #define MAX_STDIN_BYTES   (2 * 1024 * 1024)
 
 static const char *const BINARY_EXTS[] = {
@@ -59,25 +65,95 @@ typedef struct {
     char path[4096];
 } ReadCacheEntry;
 
+static void get_state_dir(char *out, size_t out_cap, bool create) {
+    const char *override = getenv("AGY_CONTEXT_GUARD_DATA_DIR");
+    if (override && *override) {
+        snprintf(out, out_cap, "%s", override);
+    } else {
+        const char *plugin_data = getenv("PLUGIN_DATA");
+        if (plugin_data && *plugin_data) {
+            snprintf(out, out_cap, "%s", plugin_data);
+        } else {
+            const char *tmpdir = getenv("TMPDIR");
+            if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+            size_t tlen = strlen(tmpdir);
+            const char *sep = (tlen > 0 && tmpdir[tlen - 1] == '/') ? "" : "/";
+            snprintf(out, out_cap, "%s%sagy-tune-data-%lu", tmpdir, sep, (unsigned long)getuid());
+        }
+    }
+    if (create) {
+        mkdir(out, 0700);
+    }
+}
+
+static bool is_paused(void) {
+    char sdir[4096];
+    char ppath[4128];
+    get_state_dir(sdir, sizeof(sdir), false);
+    size_t slen = strlen(sdir);
+    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
+    snprintf(ppath, sizeof(ppath), "%s%spaused", sdir, sep);
+    return access(ppath, F_OK) == 0;
+}
+
+static void fprint_json_escaped_n(FILE *fp, const char *s, size_t max_chars) {
+    size_t n = 0;
+    for (; *s && n < max_chars; s++, n++) {
+        unsigned char c = (unsigned char)*s;
+        switch (c) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\n': fputs("\\n", fp);  break;
+            case '\r': fputs("\\r", fp);  break;
+            case '\t': fputs("\\t", fp);  break;
+            default:
+                if (c < 0x20) {
+                    fprintf(fp, "\\u%04x", c);
+                } else {
+                    fputc(c, fp);
+                }
+        }
+    }
+}
+
+static void append_event(const char *action, const char *bname, long start, long end, const char *reason) {
+    char sdir[4096];
+    char log_path[4160];
+    get_state_dir(sdir, sizeof(sdir), true);
+    size_t slen = strlen(sdir);
+    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
+    snprintf(log_path, sizeof(log_path), "%s%sevents.jsonl", sdir, sep);
+
+    struct stat lst;
+    if (stat(log_path, &lst) == 0 && (long long)lst.st_size >= (long long)EVENT_LOG_MAX_BYTES) {
+        char prev_path[4180];
+        snprintf(prev_path, sizeof(prev_path), "%s%sevents.previous.jsonl", sdir, sep);
+        rename(log_path, prev_path);
+    }
+
+    FILE *fp = fopen(log_path, "a");
+    if (!fp) return;
+    fprintf(fp, "{\"ts\":%lld,\"action\":\"", (long long)time(NULL));
+    fprint_json_escaped_n(fp, action, 32);
+    fputs("\",\"file\":\"", fp);
+    fprint_json_escaped_n(fp, bname ? bname : "", 256);
+    fprintf(fp, "\",\"start\":%ld,\"end\":%ld,\"reason\":\"", start, end);
+    fprint_json_escaped_n(fp, reason ? reason : "", 240);
+    fputs("\"}\n", fp);
+    fclose(fp);
+}
+
 static void get_cache_path(char *out, size_t out_cap) {
     const char *override = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
     if (override && *override) {
         snprintf(out, out_cap, "%s", override);
         return;
     }
-    const char *plugin_data = getenv("PLUGIN_DATA");
-    if (plugin_data && *plugin_data) {
-        mkdir(plugin_data, 0700);
-        size_t plen = strlen(plugin_data);
-        const char *psep = (plen > 0 && plugin_data[plen - 1] == '/') ? "" : "/";
-        snprintf(out, out_cap, "%s%sread-cache-%lu.tsv", plugin_data, psep, (unsigned long)getuid());
-        return;
-    }
-    const char *tmpdir = getenv("TMPDIR");
-    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
-    size_t tlen = strlen(tmpdir);
-    const char *sep = (tlen > 0 && tmpdir[tlen - 1] == '/') ? "" : "/";
-    snprintf(out, out_cap, "%s%sagy-tune-read-cache-%lu.tsv", tmpdir, sep, (unsigned long)getuid());
+    char sdir[4096];
+    get_state_dir(sdir, sizeof(sdir), true);
+    size_t slen = strlen(sdir);
+    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
+    snprintf(out, out_cap, "%s%sread-cache-%lu.tsv", sdir, sep, (unsigned long)getuid());
 }
 
 static void sanitize_session_key(const char *src, char *out, size_t out_cap) {
@@ -115,10 +191,26 @@ static bool check_and_record_dedup(const char *session, const char *path, const 
 
     char cpath[4096];
     get_cache_path(cpath, sizeof(cpath));
+    char lock_path[4120];
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", cpath);
+    int lock_fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    if (lock_fd >= 0) {
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            close(lock_fd);
+            return false;
+        }
+    }
+
     long long now = (long long)time(NULL);
 
     ReadCacheEntry *kept = calloc(MAX_CACHE_ENTRIES + 1, sizeof(ReadCacheEntry));
-    if (!kept) return false;
+    if (!kept) {
+        if (lock_fd >= 0) {
+            flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
+        return false;
+    }
     size_t kept_n = 0;
     long long dup_age = -1;
     long dup_start = 0, dup_end = 0;
@@ -190,7 +282,12 @@ static bool check_and_record_dedup(const char *session, const char *path, const 
                  "(unchanged, already covered by lines %ld-%ld read %llds ago within %lds window). "
                  "Next: reuse content in context, edit the file, or read a different line range.",
                  bname, req_start, req_end, dup_start, dup_end, dup_age, dedup_sec);
+        append_event("dedup", bname, req_start, req_end, reason_out);
         free(kept);
+        if (lock_fd >= 0) {
+            flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         return true;
     }
 
@@ -224,6 +321,10 @@ static bool check_and_record_dedup(const char *session, const char *path, const 
     }
 
     free(kept);
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
     return false;
 }
 
@@ -231,7 +332,10 @@ static void print_allow(void) {
     fputs("{\"decision\":\"allow\"}\n", stdout);
 }
 
-static void print_allow_overwrite_range(long start, long end) {
+static void print_allow_overwrite_range(const char *bname, long start, long end, long orig_end) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "clamped to %ld-%ld (requested end=%ld)", start, end, orig_end);
+    append_event("clamp", bname, start, end, msg);
     fprintf(stdout,
             "{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n",
             start, end);
@@ -267,6 +371,11 @@ static void print_deny(const char *reason) {
     fputs("{\"decision\":\"deny\",\"reason\":\"", stdout);
     print_json_escaped(reason);
     fputs("\"}\n", stdout);
+}
+
+static void deny_with_event(const char *bname, long start, long end, const char *reason) {
+    append_event("deny", bname, start, end, reason);
+    print_deny(reason);
 }
 
 static const char *base_name(const char *path) {
@@ -499,6 +608,7 @@ static void extract_session_key(const char *raw, char *out, size_t out_cap) {
         }
     }
     const char *env_v = getenv("AGY_CONTEXT_GUARD_SESSION_ID");
+    if (!env_v || !*env_v) env_v = getenv("ANTIGRAVITY_CONVERSATION_ID");
     if (!env_v || !*env_v) env_v = getenv("AGY_SESSION_ID");
     sanitize_session_key(env_v, out, out_cap);
 }
@@ -530,6 +640,11 @@ static char *read_all_stdin(void) {
 }
 
 int main(void) {
+    if (is_paused()) {
+        print_allow();
+        return 0;
+    }
+
     char *raw = read_all_stdin();
     if (!raw || !*raw) {
         free(raw);
@@ -603,7 +718,7 @@ int main(void) {
                      "context-guard: invalid line range (%ld-%ld) for %s. "
                      "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice).",
                      start, end, bname);
-            print_deny(reason);
+            deny_with_event(bname, start, end, reason);
             free(raw);
             return 0;
         }
@@ -616,7 +731,7 @@ int main(void) {
                          "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap. "
                          "Next: locate target lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
                          span, start, end, bname, (long long)st.st_size, max_lines, bname);
-                print_deny(reason);
+                deny_with_event(bname, start, end, reason);
                 free(raw);
                 return 0;
             }
@@ -631,7 +746,7 @@ int main(void) {
                          "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
                          "Next: read a narrower slice or inspect with rg / ByteOffset.",
                          start, eff_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-                print_deny(reason);
+                deny_with_event(bname, start, eff_end, reason);
                 free(raw);
                 return 0;
             }
@@ -643,12 +758,12 @@ int main(void) {
             free(raw);
             return 0;
         }
-        free(raw);
         if (was_clamped) {
-            print_allow_overwrite_range(start, eff_end);
+            print_allow_overwrite_range(bname, start, eff_end, end);
         } else {
             print_allow();
         }
+        free(raw);
         return 0;
     }
 
@@ -656,7 +771,7 @@ int main(void) {
         snprintf(reason, sizeof(reason),
                  "context-guard: invalid StartLine (%ld) for %s. Next: use 1-based line numbers.",
                  start, bname);
-        print_deny(reason);
+        deny_with_event(bname, start, 0, reason);
         free(raw);
         return 0;
     }
@@ -669,7 +784,7 @@ int main(void) {
                      "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read). "
                      "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
                      bname, (long long)st.st_size, max_bytes, bname);
-            print_deny(reason);
+            deny_with_event(bname, 1, 0, reason);
             free(raw);
             return 0;
         }
@@ -681,7 +796,7 @@ int main(void) {
                      "context-guard: lines 1-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
                      "Next: read a narrower slice or inspect with rg / ByteOffset.",
                      clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-            print_deny(reason);
+            deny_with_event(bname, 1, clamped_end, reason);
             free(raw);
             return 0;
         }
@@ -692,8 +807,8 @@ int main(void) {
             free(raw);
             return 0;
         }
+        print_allow_overwrite_range(bname, 1, clamped_end, 0);
         free(raw);
-        print_allow_overwrite_range(1, clamped_end);
         return 0;
     }
 
@@ -713,7 +828,7 @@ int main(void) {
                      "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld). "
                      "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
                      bname, need_limit, (long long)st.st_size, max_lines, effective_start, bname);
-            print_deny(reason);
+            deny_with_event(bname, effective_start, 0, reason);
             free(raw);
             return 0;
         }
@@ -726,7 +841,7 @@ int main(void) {
                          "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
                          "Next: read a narrower slice or inspect with rg / ByteOffset.",
                          effective_start, clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-                print_deny(reason);
+                deny_with_event(bname, effective_start, clamped_end, reason);
                 free(raw);
                 return 0;
             }
@@ -738,8 +853,8 @@ int main(void) {
             free(raw);
             return 0;
         }
+        print_allow_overwrite_range(bname, effective_start, clamped_end, lines);
         free(raw);
-        print_allow_overwrite_range(effective_start, clamped_end);
         return 0;
     }
 
@@ -752,7 +867,7 @@ int main(void) {
                      "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
                      "Next: read a narrower slice or inspect with rg / ByteOffset.",
                      effective_start, effective_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-            print_deny(reason);
+            deny_with_event(bname, effective_start, effective_end, reason);
             free(raw);
             return 0;
         }
