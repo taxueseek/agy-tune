@@ -213,6 +213,22 @@ class ContextGuardTests(unittest.TestCase):
                 }
                 self.assertEqual(call_hook(cmd, p_slice, env_extra=env_off)["decision"], "allow")
 
+    def test_plugin_data_cache_path(self) -> None:
+        for label, cmd in self.targets:
+            with self.subTest(impl=label):
+                pdata = self.tmp / f"pdata_{label}"
+                target = self.tmp / f"pdata_file_{label}.py"
+                target.write_text("\n".join(f"line {i}" for i in range(1, 61)) + "\n", encoding="utf-8")
+                env_pd = {
+                    "AGY_CONTEXT_GUARD_DEDUP_SEC": "60",
+                    "PLUGIN_DATA": str(pdata),
+                }
+                payload = json.dumps({"conversationId": "sess-pd", "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 1, "EndLine": 40}}})
+                self.assertEqual(call_hook(cmd, payload, env_extra=env_pd)["decision"], "allow")
+                self.assertEqual(call_hook(cmd, payload, env_extra=env_pd)["decision"], "deny")
+                cache_files = list(pdata.glob("read-cache-*.tsv"))
+                self.assertEqual(len(cache_files), 1, msg=f"{label}: expected cache under PLUGIN_DATA")
+
 
 class DoctorAndAuditTests(unittest.TestCase):
     def test_doctor_detects_fake_disabled_mcp_agents_skills_and_agent_mode(self) -> None:
@@ -282,13 +298,31 @@ class DoctorAndAuditTests(unittest.TestCase):
                 {
                     "type": "PLANNER_RESPONSE",
                     "created_at": "2026-11-20T10:00:05Z",
+                    "input_tokens": 10000,
+                    "cache_read_tokens": 20000,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "rg foo src/"}},
+                        {"name": "read_file", "args": {"Path": "/tmp/x.py", "StartLine": 1, "EndLine": 400}},
+                    ],
+                },
+                {"type": "GENERIC", "created_at": "2026-11-20T10:00:06Z", "content": "x" * 1000},
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-11-20T10:00:06Z",
+                    "content": "A pre-tool hook changed the arguments of this tool call before it ran. Changed: StartLine, EndLine.\n" + ("y" * 400),
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-20T10:00:10Z",
                     "input_tokens": 20000,
                     "cache_read_tokens": 60000,
                     "tool_calls": [
-                        {"name": "read_file", "args": {"Path": "/tmp/x.py", "StartLine": 1, "EndLine": 400}},
+                        {"name": "read_file", "args": {"Path": "/tmp/y.py", "StartLine": 1, "EndLine": 400}},
                         {"name": "edit_file", "args": {"Path": "/tmp/x.py"}},
                     ],
                 },
+                {"type": "GENERIC", "created_at": "2026-11-20T10:00:11Z", "content": "context-guard: duplicate read of y.py"},
+                {"type": "GENERIC", "created_at": "2026-11-20T10:00:11Z", "content": "Made 1 replacement"},
             ]
             (log_dir / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
 
@@ -300,9 +334,23 @@ class DoctorAndAuditTests(unittest.TestCase):
             )
             summary = json.loads(proc.stdout)
             self.assertEqual(summary["coding_sessions"], 1)
+            self.assertEqual(summary["first_turn_ctx_median"], 30000)
             self.assertEqual(summary["first_edit_ctx_median"], 80000)
-            self.assertEqual(summary["oversized_gt250_slices"], 1)
+            self.assertEqual(summary["oversized_gt250_slices"], 2)
             self.assertEqual(summary["work_efficiently_reminders"], 1)
+            self.assertEqual(summary["unthrottled_cmds"], 1)
+            self.assertEqual(summary["guard_clamps"], 1)
+            self.assertEqual(summary["guard_denies"], 1)
+            self.assertEqual(summary["tool_output_chars"]["run_command"], 1000)
+            self.assertGreater(summary["tool_output_share_pct"]["run_command"], 50.0)
+
+            agent_proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "audit_context_bloat.py"), "--since", "2026-11-01", "--agent"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            compact = json.loads(agent_proc.stdout)
+            self.assertEqual(compact["metrics"]["guard_clamps"], 1)
+            self.assertLess(len(agent_proc.stdout), len(proc.stdout))
 
 
 class ContractAndParityGateTests(unittest.TestCase):

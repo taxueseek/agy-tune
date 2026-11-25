@@ -82,6 +82,13 @@ def _cache_path() -> str:
     if override:
         return override
     uid = os.getuid() if hasattr(os, "getuid") else 0
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        try:
+            os.makedirs(plugin_data, exist_ok=True)
+        except OSError:
+            pass
+        return os.path.join(plugin_data, f"read-cache-{uid}.tsv")
     return os.path.join(tempfile.gettempdir(), f"agy-tune-read-cache-{uid}.tsv")
 
 

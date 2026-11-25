@@ -65,6 +65,14 @@ static void get_cache_path(char *out, size_t out_cap) {
         snprintf(out, out_cap, "%s", override);
         return;
     }
+    const char *plugin_data = getenv("PLUGIN_DATA");
+    if (plugin_data && *plugin_data) {
+        mkdir(plugin_data, 0700);
+        size_t plen = strlen(plugin_data);
+        const char *psep = (plen > 0 && plugin_data[plen - 1] == '/') ? "" : "/";
+        snprintf(out, out_cap, "%s%sread-cache-%lu.tsv", plugin_data, psep, (unsigned long)getuid());
+        return;
+    }
     const char *tmpdir = getenv("TMPDIR");
     if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
     size_t tlen = strlen(tmpdir);
