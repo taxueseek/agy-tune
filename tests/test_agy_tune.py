@@ -550,6 +550,59 @@ class ControlPlaneAndParityTests(unittest.TestCase):
             self.assertEqual(summary["trend"]["earlier_first_edit_median"], 100000)
             self.assertEqual(summary["trend"]["recent_first_edit_median"], 50000)
             self.assertEqual(summary["trend"]["delta_pct"], -50.0)
+            self.assertIn("cache_hit_pct", summary)
+            self.assertIn("est_billable_quota", summary)
+
+    def test_long_context_image_guard_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            img = tdir / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 128)
+            short_tr = tdir / "short.jsonl"
+            short_tr.write_bytes(b"{}\n" * 10)
+            long_tr = tdir / "long.jsonl"
+            long_tr.write_bytes(b"x" * (410 * 1024))
+
+            impls: list[tuple[str, list[str]]] = [("python", [sys.executable, str(PY_GUARD)])]
+            if NATIVE_BIN.is_file():
+                impls.append(("native", [str(NATIVE_BIN)]))
+
+            for label, cmd in impls:
+                with self.subTest(impl=label):
+                    env = os.environ.copy()
+                    env["AGY_CONTEXT_GUARD_DATA_DIR"] = str(tdir / f"state-{label}")
+                    res_short = self._run_guard(
+                        cmd,
+                        {"transcriptPath": str(short_tr), "toolCall": {"name": "read_file", "args": {"Path": str(img)}}},
+                        env,
+                    )
+                    self.assertEqual(res_short["decision"], "allow")
+                    res_long = self._run_guard(
+                        cmd,
+                        {"transcriptPath": str(long_tr), "toolCall": {"name": "read_file", "args": {"Path": str(img)}}},
+                        env,
+                    )
+                    self.assertEqual(res_long["decision"], "deny")
+                    self.assertIn("prompt-cache", res_long["reason"])
+
+    def test_session_start_snapshot_and_fail_open(self) -> None:
+        ss_script = SCRIPTS / "session_start.py"
+        proc_ok = subprocess.run(
+            [sys.executable, str(ss_script)],
+            input=json.dumps({"cwd": str(ROOT)}),
+            capture_output=True, text=True, check=True,
+        )
+        out_ok = json.loads(proc_ok.stdout)
+        msg = out_ok["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[agy-tune snapshot]", msg)
+        self.assertLessEqual(len(msg.encode("utf-8")), 1200)
+
+        proc_home = subprocess.run(
+            [sys.executable, str(ss_script)],
+            input=json.dumps({"cwd": str(Path.home())}),
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(proc_home.stdout), {})
 
 
 if __name__ == "__main__":

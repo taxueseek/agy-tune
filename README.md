@@ -94,6 +94,7 @@ npx -y agy-tune audit --since 2026-11-01
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数 / 切片跨度 |
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（覆盖无范围与带范围单行 minified 大文件） |
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同一会话内未修改文件同区间（或子区间）重复读取拦截窗口（秒，`0` 关闭；按会话 ID 隔离，文件 `mtime`/`size` 变更后自动放行） |
+| `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 长上下文读图熔断阈值（`transcript.jsonl` 达该 KB 阈值后禁止主会话直接 `read_file` 图片，防 Prompt Cache 失效；`0` 关闭） |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | 超行处理模式：`clamp`（默认，通过 Antigravity 原生 `overwrite` 自动钳位至 200 行并当场放行，省 1 轮重试推理）；`deny`（硬拦截） |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused` 哨兵、去重缓存与 `events.jsonl` 的落盘目录（默认依次取 `PLUGIN_DATA`、`$TMPDIR/agy-tune-data-<uid>`） |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
@@ -147,7 +148,8 @@ agy-tune/
 │   ├── context_guard.py         # 纯标准库 Python 兜底实现（与 C99 行为对称）
 │   ├── control.py               # 运行时控制面（status / pause / resume）
 │   ├── doctor.py                # 环境体检器
-│   ├── audit_context_bloat.py   # 历史会话膨胀与趋势归因审计器
+│   ├── audit_context_bloat.py   # 历史会话膨胀、缓存命中与等价配额审计器
+│   ├── session_start.py         # SessionStart 冷启动微快照 Hook（<=1.2KB，200ms 熔断）
 │   └── smoke.sh                 # 精简 PATH 隔离端到端冒烟验收
 ├── tests/test_agy_tune.py       # C/Python 一致性、SSOT 与控制面单测
 └── docs/ARCHITECTURE.md         # 第一性原理架构与实测报告

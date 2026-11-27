@@ -13,5 +13,15 @@
         ]
       }
     ]
+  },
+  "agy-tune-session-snapshot": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/session_start.py",
+        "timeout": 3
+      }
+    ]
   }
 }

@@ -24,9 +24,11 @@ MAX_LINES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250"))
 CLAMP_LINES = min(MAX_LINES, 200)
 MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
 DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
+IMAGE_KB = int(os.environ.get("AGY_CONTEXT_GUARD_IMAGE_KB", "400"))
 CLAMP_MODE = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
 MAX_CACHE_ENTRIES = 64
 EVENT_LOG_MAX_BYTES = 262144
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
     ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
@@ -245,6 +247,21 @@ def evaluate(payload: dict) -> dict:
         return {"decision": "allow"}
 
     ext = os.path.splitext(path)[1].lower()
+    if ext in IMAGE_EXTS and IMAGE_KB > 0:
+        tpath = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+        if tpath and os.path.isfile(tpath):
+            try:
+                tsize = os.path.getsize(tpath)
+                if tsize >= IMAGE_KB * 1024:
+                    bname = os.path.basename(path)
+                    return _deny(
+                        bname, 0, 0,
+                        f"context-guard: reading image {bname} in a long session (transcript {tsize // 1024}KB >= {IMAGE_KB}KB) "
+                        "risks prompt-cache invalidation and TTFT spikes. "
+                        "Next: delegate image inspection to a read-only subagent and return text findings.",
+                    )
+            except OSError:
+                pass
     if ext in BINARY_EXTS:
         return {"decision": "allow"}
 

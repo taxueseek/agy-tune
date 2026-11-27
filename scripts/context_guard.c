@@ -26,9 +26,14 @@
 #define DEFAULT_CLAMP_LINES 200
 #define DEFAULT_MAX_BYTES 32768
 #define DEFAULT_DEDUP_SEC 60
+#define DEFAULT_IMAGE_KB 400
 #define MAX_CACHE_ENTRIES 64
 #define EVENT_LOG_MAX_BYTES 262144
 #define MAX_STDIN_BYTES   (2 * 1024 * 1024)
+
+static const char *const IMAGE_EXTS[] = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", NULL
+};
 
 static const char *const BINARY_EXTS[] = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
@@ -383,7 +388,7 @@ static const char *base_name(const char *path) {
     return slash ? slash + 1 : path;
 }
 
-static bool is_binary_ext(const char *path) {
+static bool has_ext_in_list(const char *path, const char *const *list) {
     const char *name = base_name(path);
     const char *dot = strrchr(name, '.');
     if (!dot) return false;
@@ -393,10 +398,18 @@ static bool is_binary_ext(const char *path) {
     for (size_t i = 0; i <= n; i++) {
         ext[i] = (char)tolower((unsigned char)dot[i]);
     }
-    for (int i = 0; BINARY_EXTS[i]; i++) {
-        if (strcmp(ext, BINARY_EXTS[i]) == 0) return true;
+    for (int i = 0; list[i]; i++) {
+        if (strcmp(ext, list[i]) == 0) return true;
     }
     return false;
+}
+
+static bool is_binary_ext(const char *path) {
+    return has_ext_in_list(path, BINARY_EXTS);
+}
+
+static bool is_image_ext(const char *path) {
+    return has_ext_in_list(path, IMAGE_EXTS);
 }
 
 /* Minimal JSON navigation helpers (fail-open safe). */
@@ -688,6 +701,34 @@ int main(void) {
         free(raw);
         print_allow();
         return 0;
+    }
+
+    if (is_image_ext(path)) {
+        long img_kb = env_nonneg_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEFAULT_IMAGE_KB);
+        if (img_kb > 0) {
+            static const char *const TKEYS[] = {"transcriptPath", "transcript_path", NULL};
+            char tpath[4096] = {0};
+            for (int i = 0; TKEYS[i]; i++) {
+                const char *tv = find_obj_key(raw, TKEYS[i]);
+                if (tv && parse_json_string(tv, tpath, sizeof(tpath)) && *tpath) break;
+                tpath[0] = '\0';
+            }
+            if (*tpath) {
+                struct stat tst;
+                if (stat(tpath, &tst) == 0 && (long long)tst.st_size >= (long long)img_kb * 1024LL) {
+                    char ireason[1024];
+                    const char *ibname = base_name(path);
+                    snprintf(ireason, sizeof(ireason),
+                             "context-guard: reading image %s in a long session (transcript %lldKB >= %ldKB) "
+                             "risks prompt-cache invalidation and TTFT spikes. "
+                             "Next: delegate image inspection to a read-only subagent and return text findings.",
+                             ibname, (long long)(tst.st_size / 1024), img_kb);
+                    deny_with_event(ibname, 0, 0, ireason);
+                    free(raw);
+                    return 0;
+                }
+            }
+        }
     }
 
     if (is_binary_ext(path)) {

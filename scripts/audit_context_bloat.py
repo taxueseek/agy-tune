@@ -12,8 +12,10 @@ import glob
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 BIN_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
     ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
@@ -70,6 +72,14 @@ def analyze_transcript(fp: str) -> dict | None:
     guard_denies = 0
     guard_clamps = 0
     guard_retries = 0
+    turns = 0
+    total_input_tokens = 0
+    total_cache_read_tokens = 0
+    total_output_tokens = 0
+    long_ctx_image_reads = 0
+    output_spills = 0
+    stall_gt60s = 0
+    prev_ts: datetime | None = None
     tool_output_chars: dict[str, int] = {k: 0 for k in (*TRACKED_TOOLS, "other")}
 
     pending_tools: list[tuple[str, str]] = []
@@ -81,7 +91,23 @@ def analyze_transcript(fp: str) -> dict | None:
             if "work efficiently" in (obj.get("content") or "").lower():
                 reminders += 1
         elif t == "PLANNER_RESPONSE":
-            ctx = (obj.get("input_tokens") or 0) + (obj.get("cache_read_tokens") or 0)
+            turns += 1
+            in_tok = obj.get("input_tokens") or 0
+            cache_tok = obj.get("cache_read_tokens") or 0
+            out_tok = obj.get("output_tokens") or 0
+            total_input_tokens += in_tok
+            total_cache_read_tokens += cache_tok
+            total_output_tokens += out_tok
+            ctx = in_tok + cache_tok
+            ts_str = obj.get("created_at")
+            if isinstance(ts_str, str) and ts_str:
+                try:
+                    cur_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                    if prev_ts is not None and (cur_dt - prev_ts).total_seconds() > 60:
+                        stall_gt60s += 1
+                    prev_ts = cur_dt
+                except ValueError:
+                    pass
             if ctx > 0 and first_turn_ctx == 0:
                 first_turn_ctx = ctx
             if ctx > peak_ctx:
@@ -100,6 +126,8 @@ def analyze_transcript(fp: str) -> dict | None:
                     turn_has_edit = True
                 elif name == "read_file":
                     turn_reads += 1
+                    if path and ctx >= 120000 and os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+                        long_ctx_image_reads += 1
                     if path:
                         turn_read_paths.add(path)
                         if path in last_denied_paths:
@@ -145,6 +173,8 @@ def analyze_transcript(fp: str) -> dict | None:
                     last_denied_paths.add(tool_path)
             elif tool_name == "read_file" and "A pre-tool hook changed the arguments" in content:
                 guard_clamps += 1
+            if "output was truncated due to being too long" in content or ".system_generated/steps/" in content:
+                output_spills += 1
 
     return {
         "conv_id": conv_id[:8],
@@ -163,6 +193,13 @@ def analyze_transcript(fp: str) -> dict | None:
         "guard_denies": guard_denies,
         "guard_clamps": guard_clamps,
         "guard_retries": guard_retries,
+        "turns": turns,
+        "input_tokens": total_input_tokens,
+        "cache_read_tokens": total_cache_read_tokens,
+        "output_tokens": total_output_tokens,
+        "long_ctx_image_reads": long_ctx_image_reads,
+        "output_spills": output_spills,
+        "stall_gt60s": stall_gt60s,
         "tool_output_chars": tool_output_chars,
     }
 
@@ -220,6 +257,15 @@ def main() -> int:
     # Conservative savings estimate: ~2.5k tokens per clamped/denied oversized or duplicate read
     est_guard_saved_tokens = (guard_clamps + guard_denies) * 2500
 
+    sum_in = sum(r["input_tokens"] for r in rows)
+    sum_cache = sum(r["cache_read_tokens"] for r in rows)
+    sum_out = sum(r["output_tokens"] for r in rows)
+    cache_hit_pct = round(sum_cache * 100.0 / (sum_in + sum_cache), 1) if (sum_in + sum_cache) else 0.0
+    est_billable_quota = int(sum_in + 0.1 * sum_cache + 5.0 * sum_out)
+    long_ctx_images = sum(r["long_ctx_image_reads"] for r in rows)
+    output_spills = sum(r["output_spills"] for r in rows)
+    stalls_gt60s = sum(r["stall_gt60s"] for r in rows)
+
     summary = {
         "since": args.since,
         "total_sessions": len(rows),
@@ -239,6 +285,11 @@ def main() -> int:
         "guard_clamps": guard_clamps,
         "guard_retries": sum(r["guard_retries"] for r in rows),
         "est_guard_saved_tokens": est_guard_saved_tokens,
+        "cache_hit_pct": cache_hit_pct,
+        "est_billable_quota": est_billable_quota,
+        "long_ctx_image_reads": long_ctx_images,
+        "output_spills": output_spills,
+        "stalls_gt60s": stalls_gt60s,
         "tool_output_chars": agg_tool_chars,
         "tool_output_share_pct": tool_share_pct,
         "top_sessions": sorted(coding, key=lambda x: x["first_edit_ctx"], reverse=True)[: args.top],
@@ -261,6 +312,11 @@ def main() -> int:
                 "guard_clamps": summary["guard_clamps"],
                 "guard_retries": summary["guard_retries"],
                 "est_guard_saved_tokens": summary["est_guard_saved_tokens"],
+                "cache_hit_pct": summary["cache_hit_pct"],
+                "est_billable_quota": summary["est_billable_quota"],
+                "long_ctx_image_reads": summary["long_ctx_image_reads"],
+                "output_spills": summary["output_spills"],
+                "stalls_gt60s": summary["stalls_gt60s"],
             },
             "trend": summary["trend"],
             "tool_output_share_pct": tool_share_pct,
@@ -309,6 +365,11 @@ def main() -> int:
         f"  context-guard hits: clamps={summary['guard_clamps']}, "
         f"denies={summary['guard_denies']}, same-file retries={summary['guard_retries']}, "
         f"est saved≈{summary['est_guard_saved_tokens']/1000:.1f}k tokens"
+    )
+    print(
+        f"  Cache & Quota: cache_hit={summary['cache_hit_pct']}%, stalls(>60s)={summary['stalls_gt60s']}, "
+        f"long_ctx_imgs={summary['long_ctx_image_reads']}, spills={summary['output_spills']}, "
+        f"est_quota≈{summary['est_billable_quota']/1_000_000:.2f}M eq"
     )
     if summary["trend"]:
         t = summary["trend"]
