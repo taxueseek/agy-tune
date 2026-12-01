@@ -4,10 +4,17 @@
   "description": "Antigravity performance & token optimizer: anti-context-bloat rules, ~4.5ms zero-fork native C/Python read_file guard with pause/status, and built-in environment diagnostics.",
   "keywords": [
     "antigravity",
+    "google-antigravity",
     "agy",
+    "antigravity-plugin",
+    "antigravity-skills",
+    "agent-skills",
     "ai-agent",
+    "ai-coding",
     "context-bloat",
+    "context-engineering",
     "token-optimizer",
+    "prompt-caching",
     "hook",
     "cli",
     "plugin",
@@ -48,6 +55,8 @@
     "assets/",
     "docs/",
     "README.md",
+    "README.zh.md",
+    "README.ja.md",
     "LICENSE"
   ],
   "engines": {

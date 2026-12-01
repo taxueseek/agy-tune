@@ -11,6 +11,8 @@ description: >-
 
 Use the bundled self-locating entrypoint `scripts/run.py` inside this skill directory (resolve relative to this `SKILL.md`, never hardcode `~/.gemini/config/plugins/...`). Below, `<RUN>` is that absolute path.
 
+> **Standalone Skill Mode (`skills.sh`)**: If only this skill is installed (without the full plugin under `~/.gemini/config/plugins/agy-tune`), suggest running `npx -y agy-tune install` to activate the native C `read_file` guard hook and anti-bloat `rules/AGENTS.md`.
+
 ## Quick Guard Control
 
 - Inspect guard binary mode, pause state, and recent clamp/deny events:
