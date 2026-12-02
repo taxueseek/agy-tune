@@ -107,6 +107,7 @@ npx -y agy-tune audit --since 2026-11-01
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同一会话内未修改文件同区间（或子区间）重复读取拦截窗口（秒，`0` 关闭；按会话 ID 隔离，文件 `mtime`/`size` 变更后自动放行） |
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 长上下文读图熔断阈值（`transcript.jsonl` 达该 KB 阈值后禁止主会话直接 `read_file` 图片，防 Prompt Cache 失效；`0` 关闭） |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | 超行处理模式：`clamp`（默认，通过 Antigravity 原生 `overwrite` 自动钳位至 200 行并当场放行，省 1 轮重试推理）；`deny`（硬拦截） |
+| `AGY_CONTEXT_GUARD_OUTLINE` | `0` | 可选慢路径增强（设为 `1` 开启）：源码大文件触发拦截且本机装有 `ast-grep`（>= 0.51）时，在 200 ms 超时预算内自动将 `<=1600 B` 带行号符号目录内联进拦截提示（零依赖，未装自动降级） |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused` 哨兵、去重缓存与 `events.jsonl` 的落盘目录（默认依次取 `PLUGIN_DATA`、`$TMPDIR/agy-tune-data-<uid>`） |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
 

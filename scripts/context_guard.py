@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,9 +28,17 @@ MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
 DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
 IMAGE_KB = int(os.environ.get("AGY_CONTEXT_GUARD_IMAGE_KB", "400"))
 CLAMP_MODE = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
+OUTLINE_ENABLED = os.environ.get("AGY_CONTEXT_GUARD_OUTLINE", "0").strip().lower() in {"1", "true", "yes", "on"}
+OUTLINE_MAX_BYTES = 1600
+OUTLINE_TIMEOUT_SEC = 0.2
 MAX_CACHE_ENTRIES = 64
 EVENT_LOG_MAX_BYTES = 262144
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+CODE_EXTS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".scala", ".lua",
+}
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
     ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
@@ -224,6 +234,63 @@ def _check_and_record_dedup(session: str, path: str, start: int, end: int, mtime
             lock_fh.close()
 
 
+def _find_ast_grep() -> str | None:
+    found = shutil.which("ast-grep")
+    if found:
+        return found
+    candidates = [
+        "/opt/homebrew/bin/ast-grep",
+        "/usr/local/bin/ast-grep",
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "ast-grep"),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _run_ast_grep_outline(path: str) -> str:
+    if not OUTLINE_ENABLED:
+        return ""
+    binary = _find_ast_grep()
+    if not binary:
+        return ""
+    try:
+        proc = subprocess.run(
+            [binary, "outline", path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=OUTLINE_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    raw = proc.stdout
+    truncated = len(raw) > OUTLINE_MAX_BYTES
+    snippet = raw[:OUTLINE_MAX_BYTES].decode("utf-8", errors="ignore").rstrip()
+    if not snippet:
+        return ""
+    return f"{snippet}\n...(truncated)" if truncated else snippet
+
+
+def _build_locate_hint(path: str, bname: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in CODE_EXTS:
+        hint = (
+            f"Next: run ast-grep outline {bname} (or rg -n \"<pattern>\" {bname}) "
+            "to locate target lines, then read_file with StartLine/EndLine (<=200 lines)."
+        )
+        outline = _run_ast_grep_outline(path)
+        if outline:
+            return f"{hint}\nOutline:\n{outline}"
+        return hint
+    return (
+        f"Next: locate target lines with rg -n \"<pattern>\" {bname}, "
+        "then read_file with StartLine/EndLine (<=200 lines)."
+    )
+
+
 def _deny(bname: str, start: int, end: int, reason: str) -> dict:
     _record_event("deny", bname, start, end, reason)
     return {"decision": "deny", "reason": reason}
@@ -292,8 +359,7 @@ def evaluate(payload: dict) -> dict:
                 return _deny(
                     bname, start, end,
                     f"context-guard: requested {span} lines ({start}-{end}) of {bname} ({size} bytes), "
-                    f"exceeding {MAX_LINES}-line cap. "
-                    f"Next: locate target lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+                    f"exceeding {MAX_LINES}-line cap. {_build_locate_hint(path, bname)}",
                 )
             eff_end = start + CLAMP_LINES - 1
             was_clamped = True
@@ -330,8 +396,7 @@ def evaluate(payload: dict) -> dict:
                 return _deny(
                     bname, 1, 0,
                     f"context-guard: {bname} is {size} bytes "
-                    f"(>{MAX_BYTES}-byte cap for unbounded read). "
-                    f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+                    f"(>{MAX_BYTES}-byte cap for unbounded read). {_build_locate_hint(path, bname)}",
                 )
             clamped_end = CLAMP_LINES
             slice_bytes = _range_bytes_up_to(path, 1, clamped_end, MAX_BYTES)
@@ -357,8 +422,7 @@ def evaluate(payload: dict) -> dict:
             return _deny(
                 bname, effective_start, 0,
                 f"context-guard: {bname} has >{need_limit} lines ({size} bytes, "
-                f">{MAX_LINES} lines from line {effective_start}). "
-                f"Next: locate lines with rg -n \"<pattern>\" {bname}, then read_file with StartLine/EndLine (<=200 lines).",
+                f">{MAX_LINES} lines from line {effective_start}). {_build_locate_hint(path, bname)}",
             )
         clamped_end = effective_start + CLAMP_LINES - 1
         if size > MAX_BYTES:

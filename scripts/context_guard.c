@@ -12,6 +12,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,12 +30,21 @@
 #define DEFAULT_MAX_BYTES 32768
 #define DEFAULT_DEDUP_SEC 60
 #define DEFAULT_IMAGE_KB 400
+#define OUTLINE_MAX_BYTES 1600
+#define OUTLINE_TIMEOUT_MS 200
 #define MAX_CACHE_ENTRIES 64
 #define EVENT_LOG_MAX_BYTES 262144
 #define MAX_STDIN_BYTES   (2 * 1024 * 1024)
 
 static const char *const IMAGE_EXTS[] = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", NULL
+};
+
+static const char *const CODE_EXTS[] = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".scala", ".lua",
+    NULL
 };
 
 static const char *const BINARY_EXTS[] = {
@@ -412,6 +424,173 @@ static bool is_image_ext(const char *path) {
     return has_ext_in_list(path, IMAGE_EXTS);
 }
 
+static bool is_code_ext(const char *path) {
+    return has_ext_in_list(path, CODE_EXTS);
+}
+
+static bool is_outline_enabled(void) {
+    const char *v = getenv("AGY_CONTEXT_GUARD_OUTLINE");
+    if (!v || !*v) return false;
+    while (*v && isspace((unsigned char)*v)) v++;
+    return strcasecmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
+           strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0;
+}
+
+static bool find_ast_grep(char *out, size_t out_cap) {
+    const char *path_env = getenv("PATH");
+    if (path_env && *path_env) {
+        const char *p = path_env;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            if (len > 0 && len + 10 < out_cap) {
+                memcpy(out, p, len);
+                snprintf(out + len, out_cap - len, "/ast-grep");
+                if (access(out, X_OK) == 0) return true;
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    const char *fallbacks[] = {"/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep", NULL};
+    for (size_t i = 0; fallbacks[i] != NULL; i++) {
+        if (access(fallbacks[i], X_OK) == 0) {
+            snprintf(out, out_cap, "%s", fallbacks[i]);
+            return true;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        snprintf(out, out_cap, "%s/.local/bin/ast-grep", home);
+        if (access(out, X_OK) == 0) return true;
+    }
+    return false;
+}
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+
+static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_cap) {
+    if (!is_outline_enabled() || out_cap < 32) return false;
+    char bin_path[1024];
+    if (!find_ast_grep(bin_path, sizeof(bin_path))) return false;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        char *argv[] = {bin_path, "outline", (char *)file_path, NULL};
+        execv(bin_path, argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    size_t limit = (OUTLINE_MAX_BYTES < out_cap - 16) ? OUTLINE_MAX_BYTES : (out_cap - 16);
+    size_t got = 0;
+    bool truncated = false;
+    bool timed_out = false;
+    long long deadline = now_ms() + OUTLINE_TIMEOUT_MS;
+
+    for (;;) {
+        long long rem = deadline - now_ms();
+        if (rem <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct pollfd pfd;
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        char buf[512];
+        ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (got < limit) {
+                size_t take = ((size_t)n <= limit - got) ? (size_t)n : (limit - got);
+                memcpy(out + got, buf, take);
+                got += take;
+                if ((size_t)n > take) truncated = true;
+            } else {
+                truncated = true;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        return false;
+    }
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return false;
+    }
+    while (got > 0 && isspace((unsigned char)out[got - 1])) got--;
+    if (got == 0) return false;
+    out[got] = '\0';
+    if (truncated && got + 15 < out_cap) {
+        memcpy(out + got, "\n...(truncated)", 16);
+    }
+    return true;
+}
+
+static void append_locate_hint(char *reason, size_t cap, const char *path, const char *bname) {
+    size_t len = strlen(reason);
+    if (len >= cap - 1) return;
+    if (is_code_ext(path)) {
+        snprintf(reason + len, cap - len,
+                 " Next: run ast-grep outline %s (or rg -n \"<pattern>\" %s) "
+                 "to locate target lines, then read_file with StartLine/EndLine (<=200 lines).",
+                 bname, bname);
+        char outline[OUTLINE_MAX_BYTES + 32];
+        if (run_ast_grep_outline(path, outline, sizeof(outline))) {
+            len = strlen(reason);
+            if (len < cap - 16) {
+                snprintf(reason + len, cap - len, "\nOutline:\n%s", outline);
+            }
+        }
+    } else {
+        snprintf(reason + len, cap - len,
+                 " Next: locate target lines with rg -n \"<pattern>\" %s, "
+                 "then read_file with StartLine/EndLine (<=200 lines).",
+                 bname);
+    }
+}
+
 /* Minimal JSON navigation helpers (fail-open safe). */
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -750,7 +929,7 @@ int main(void) {
     char session[128];
     extract_session_key(raw, session, sizeof(session));
 
-    char reason[1024];
+    char reason[3072];
     const char *bname = base_name(path);
 
     if (has_start && has_end) {
@@ -769,9 +948,9 @@ int main(void) {
         if (span > max_lines) {
             if (!clamp_mode) {
                 snprintf(reason, sizeof(reason),
-                         "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap. "
-                         "Next: locate target lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                         span, start, end, bname, (long long)st.st_size, max_lines, bname);
+                         "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap.",
+                         span, start, end, bname, (long long)st.st_size, max_lines);
+                append_locate_hint(reason, sizeof(reason), path, bname);
                 deny_with_event(bname, start, end, reason);
                 free(raw);
                 return 0;
@@ -822,9 +1001,9 @@ int main(void) {
     if (effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
         if (!clamp_mode) {
             snprintf(reason, sizeof(reason),
-                     "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read). "
-                     "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                     bname, (long long)st.st_size, max_bytes, bname);
+                     "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read).",
+                     bname, (long long)st.st_size, max_bytes);
+            append_locate_hint(reason, sizeof(reason), path, bname);
             deny_with_event(bname, 1, 0, reason);
             free(raw);
             return 0;
@@ -866,9 +1045,9 @@ int main(void) {
     if (remaining > max_lines) {
         if (!clamp_mode) {
             snprintf(reason, sizeof(reason),
-                     "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld). "
-                     "Next: locate lines with rg -n \"<pattern>\" %s, then read_file with StartLine/EndLine (<=200 lines).",
-                     bname, need_limit, (long long)st.st_size, max_lines, effective_start, bname);
+                     "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld).",
+                     bname, need_limit, (long long)st.st_size, max_lines, effective_start);
+            append_locate_hint(reason, sizeof(reason), path, bname);
             deny_with_event(bname, effective_start, 0, reason);
             free(raw);
             return 0;

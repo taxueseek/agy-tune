@@ -604,6 +604,70 @@ class ControlPlaneAndParityTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(proc_home.stdout), {})
 
+    def test_ast_grep_hint_and_optional_inline_outline_parity(self) -> None:
+        import shutil
+        has_ast_grep = bool(
+            shutil.which("ast-grep")
+            or Path("/opt/homebrew/bin/ast-grep").is_file()
+            or Path("/usr/local/bin/ast-grep").is_file()
+        )
+        impls: list[tuple[str, list[str]]] = [
+            ("python", [sys.executable, str(PY_GUARD)]),
+            ("router", [str(RUN_GUARD)]),
+        ]
+        if NATIVE_BIN.is_file():
+            impls.append(("native", [str(NATIVE_BIN)]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            code_f = tdir / "big_mod.py"
+            code_f.write_text(
+                "def alpha_target():\n    return 1\n"
+                + "".join(f"# pad {i}\n" for i in range(1, 300))
+                + "def omega_target():\n    return 2\n",
+                encoding="utf-8",
+            )
+            txt_f = tdir / "big_notes.txt"
+            txt_f.write_text("".join(f"note line {i}\n" for i in range(1, 320)), encoding="utf-8")
+
+            for label, cmd in impls:
+                with self.subTest(impl=label):
+                    base_env = os.environ.copy()
+                    base_env["AGY_CONTEXT_GUARD_DATA_DIR"] = str(tdir / f"state-{label}")
+                    base_env["AGY_CONTEXT_GUARD_MODE"] = "deny"
+                    base_env["AGY_CONTEXT_GUARD_OUTLINE"] = "0"
+
+                    # Plan 1: source file gets ast-grep outline hint, no inline outline by default
+                    res_code = self._run_guard(
+                        cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(code_f)}}}, base_env
+                    )
+                    self.assertEqual(res_code["decision"], "deny")
+                    self.assertIn("ast-grep outline big_mod.py", res_code["reason"])
+                    self.assertNotIn("\nOutline:\n", res_code["reason"])
+
+                    # Plan 1: plain text file keeps rg -n hint only
+                    res_txt = self._run_guard(
+                        cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(txt_f)}}}, base_env
+                    )
+                    self.assertEqual(res_txt["decision"], "deny")
+                    self.assertNotIn("ast-grep outline", res_txt["reason"])
+
+                    # Plan 2: opt-in AGY_CONTEXT_GUARD_OUTLINE=1 inlines symbol outline for source files only
+                    opt_env = dict(base_env)
+                    opt_env["AGY_CONTEXT_GUARD_OUTLINE"] = "1"
+                    res_opt_txt = self._run_guard(
+                        cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(txt_f)}}}, opt_env
+                    )
+                    self.assertNotIn("\nOutline:\n", res_opt_txt["reason"])
+
+                    res_opt_code = self._run_guard(
+                        cmd, {"toolCall": {"name": "read_file", "args": {"Path": str(code_f)}}}, opt_env
+                    )
+                    self.assertEqual(res_opt_code["decision"], "deny")
+                    if has_ast_grep:
+                        self.assertIn("\nOutline:\n", res_opt_code["reason"])
+                        self.assertIn("omega_target", res_opt_code["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

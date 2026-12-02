@@ -107,6 +107,7 @@ npx -y agy-tune audit --since 2026-11-01
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同一セッション内で未変更ファイルの重複読み込みを抑止する秒数（`0` で無効） |
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 長文セッション時の画像読み込み遮断しきい値（`transcript.jsonl` の KB、`0` で無効） |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | 上限超過時の動作：`clamp`（デフォルト、200 行へ自動クランプして即許可）または `deny`（拒否） |
+| `AGY_CONTEXT_GUARD_OUTLINE` | `0` | オプションのスローパス拡張（`1` で有効化）：大きなソースコードの拒否時にローカル `ast-grep`（>= 0.51）があれば、`<=1600 B` のシンボル行番号一覧を 200 ms 上限で拒否理由へ直接埋め込み（未導入時は自動フォールバック） |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | `paused` センチネル・重複キャッシュ・`events.jsonl` の保存先を上書き |
 | `AGY_HOME` | `~/.gemini` | `doctor.py` / `audit_context_bloat.py` の診断ルートディレクトリを上書き |
 

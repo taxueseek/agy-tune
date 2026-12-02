@@ -109,6 +109,7 @@ Inside Antigravity, you can also click the suggested prompts in the plugin panel
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | Duplicate-read dedup window in seconds within the same session for unchanged files (`0` to disable; isolated by session ID and invalidated on `mtime`/`size` change) |
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | Long-context image read circuit-breaker threshold in KB of `transcript.jsonl` (blocks direct main-session image `read_file` to protect prompt cache; `0` to disable) |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | Oversized read handling: `clamp` (default, auto-clamps to 200 lines via Antigravity native `overwrite` and allows immediately, saving 1 retry turn) or `deny` (hard block) |
+| `AGY_CONTEXT_GUARD_OUTLINE` | `0` | Optional slow-path enhancement (`1` to enable): when oversized source-code reads are denied and local `ast-grep` (>= 0.51) is installed, inlines a `<=1600 B` symbol outline (200 ms timeout, zero-dependency fail-open) directly into the deny reason |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused` sentinel, dedup cache, and `events.jsonl` (defaults to `PLUGIN_DATA`, then `$TMPDIR/agy-tune-data-<uid>`) |
 | `AGY_HOME` | `~/.gemini` | Override diagnostics root directory for `doctor.py` and `audit_context_bloat.py` |
 
