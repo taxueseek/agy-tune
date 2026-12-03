@@ -13,6 +13,8 @@ const COPY_ITEMS = [
   "plugin.json",
   "hooks.json",
   "README.md",
+  "README.zh.md",
+  "README.ja.md",
   "LICENSE",
   "assets",
   "docs",
@@ -103,9 +105,23 @@ function cmdUninstall() {
   }
 }
 
+function findPython3() {
+  for (const cand of ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python3"]) {
+    if (cand.startsWith("/") ? fs.existsSync(cand) : hasCommand(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
 function cmdPythonScript(scriptName, extraArgs) {
+  const py = findPython3();
+  if (!py) {
+    console.error("agy-tune: Python 3 not found in PATH. Install Python 3 to run diagnostics.");
+    process.exit(1);
+  }
   const scriptPath = path.join(PKG_ROOT, "scripts", scriptName);
-  const res = run("python3", [scriptPath, ...extraArgs]);
+  const res = run(py, [scriptPath, ...extraArgs]);
   process.exit(res.status == null ? 1 : res.status);
 }
 

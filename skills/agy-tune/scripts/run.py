@@ -2,6 +2,7 @@
 """Self-locating skill entrypoint that dispatches to plugin root scripts."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -33,8 +34,16 @@ def main() -> int:
     plugin_root = Path(__file__).resolve().parents[3]
     target = plugin_root / "scripts" / script_name
     if not target.is_file():
-        sys.stderr.write(f"agy-tune: script not found at {target}\n")
-        return 1
+        agy_home = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
+        fallback = agy_home / "config" / "plugins" / "agy-tune" / "scripts" / script_name
+        if fallback.is_file():
+            target = fallback
+        else:
+            sys.stderr.write(
+                f"agy-tune: script not found at {target} (standalone skill mode). "
+                "Install the full plugin with: npx -y agy-tune install\n"
+            )
+            return 1
 
     sys.path.insert(0, str(target.parent))
     sys.argv = [str(target), *([cmd] if pass_cmd else []), *sys.argv[2:]]

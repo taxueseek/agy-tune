@@ -20,13 +20,24 @@ NATIVE_BIN = ROOT / "bin" / "context-guard"
 
 def call_hook(cmd: list[str], payload: str, env_extra: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
-    env.pop("AGY_CONTEXT_GUARD_MAX_LINES", None)
-    env.pop("AGY_CONTEXT_GUARD_MAX_BYTES", None)
-    env.pop("AGY_CONTEXT_GUARD_CACHE_FILE", None)
-    env.pop("AGY_CONTEXT_GUARD_MODE", None)
+    for var in (
+        "PLUGIN_DATA",
+        "AGY_CONTEXT_GUARD_MAX_LINES",
+        "AGY_CONTEXT_GUARD_MAX_BYTES",
+        "AGY_CONTEXT_GUARD_CACHE_FILE",
+        "AGY_CONTEXT_GUARD_MODE",
+        "AGY_CONTEXT_GUARD_IMAGE_KB",
+        "AGY_CONTEXT_GUARD_OUTLINE",
+    ):
+        env.pop(var, None)
     env["AGY_CONTEXT_GUARD_DEDUP_SEC"] = "0"
     if env_extra:
         env.update(env_extra)
+    if "AGY_CONTEXT_GUARD_DATA_DIR" not in env and "PLUGIN_DATA" not in env:
+        with tempfile.TemporaryDirectory(prefix="agy-test-hook-") as td:
+            env["AGY_CONTEXT_GUARD_DATA_DIR"] = td
+            proc = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
+            return json.loads(proc.stdout.decode("utf-8"))
     proc = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
     return json.loads(proc.stdout.decode("utf-8"))
 
@@ -367,10 +378,10 @@ class ContractAndParityGateTests(unittest.TestCase):
             "EVENT_LOG_MAX_BYTES": int(re.search(r"#define\s+EVENT_LOG_MAX_BYTES\s+(\d+)", c_src).group(1)),
         }
         py_consts = {
-            "MAX_LINES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1)),
+            "MAX_LINES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"?(\d+)"?', py_src).group(1)),
             "CLAMP_LINES": int(re.search(r"CLAMP_LINES\s*=\s*min\(MAX_LINES,\s*(\d+)\)", py_src).group(1)),
-            "MAX_BYTES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1)),
-            "DEDUP_SEC": int(re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1)),
+            "MAX_BYTES": int(re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"?(\d+)"?', py_src).group(1)),
+            "DEDUP_SEC": int(re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"?(\d+)"?', py_src).group(1)),
             "MAX_CACHE_ENTRIES": int(re.search(r"MAX_CACHE_ENTRIES\s*=\s*(\d+)", py_src).group(1)),
             "EVENT_LOG_MAX_BYTES": int(re.search(r"EVENT_LOG_MAX_BYTES\s*=\s*(\d+)", py_src).group(1)),
         }
@@ -433,9 +444,9 @@ class ContractAndParityGateTests(unittest.TestCase):
 
         py_src = PY_GUARD.read_text(encoding="utf-8")
         expected_defaults = {
-            "AGY_CONTEXT_GUARD_MAX_LINES": re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"(\d+)"', py_src).group(1),
-            "AGY_CONTEXT_GUARD_MAX_BYTES": re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"(\d+)"', py_src).group(1),
-            "AGY_CONTEXT_GUARD_DEDUP_SEC": re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"(\d+)"', py_src).group(1),
+            "AGY_CONTEXT_GUARD_MAX_LINES": re.search(r'AGY_CONTEXT_GUARD_MAX_LINES",\s*"?(\d+)"?', py_src).group(1),
+            "AGY_CONTEXT_GUARD_MAX_BYTES": re.search(r'AGY_CONTEXT_GUARD_MAX_BYTES",\s*"?(\d+)"?', py_src).group(1),
+            "AGY_CONTEXT_GUARD_DEDUP_SEC": re.search(r'AGY_CONTEXT_GUARD_DEDUP_SEC",\s*"?(\d+)"?', py_src).group(1),
             "AGY_CONTEXT_GUARD_MODE": re.search(r'AGY_CONTEXT_GUARD_MODE",\s*"([a-z]+)"', py_src).group(1),
         }
         for env_name, val in expected_defaults.items():
@@ -836,6 +847,164 @@ class FloorsLedgerAndBenchTests(unittest.TestCase):
             rep_bad = json.loads(proc_bad.stdout)
             self.assertFalse(rep_bad["evaluation"]["gates_ok"])
             self.assertEqual(rep_bad["evaluation"]["verdict"], "reject")
+
+            # Crashing / invalid-JSON candidate must also be rejected cleanly instead of raising traceback
+            crash_cand = tdir / "crash_cand.py"
+            crash_cand.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+            proc_crash = subprocess.run(
+                [
+                    sys.executable, str(run_py), "bench", "guard",
+                    "--samples", "1",
+                    "--candidate-cmd", f"{sys.executable} {crash_cand}",
+                    "--no-ledger", "--json",
+                ],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            rep_crash = json.loads(proc_crash.stdout)
+            self.assertFalse(rep_crash["evaluation"]["gates_ok"])
+            self.assertEqual(rep_crash["evaluation"]["verdict"], "reject")
+
+
+class HardeningAndContractRegressionTests(unittest.TestCase):
+    def test_endline_only_and_byte_offset_pagination_parity(self) -> None:
+        targets = [("python", [sys.executable, str(PY_GUARD)])]
+        if NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK):
+            targets.append(("c-binary", [str(NATIVE_BIN)]))
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            big = tdir / "big.py"
+            big.write_text("\n".join(f"line {i}" for i in range(1, 401)) + "\n", encoding="utf-8")
+            minified = tdir / "huge.min.json"
+            minified.write_text('{"blob":"' + ("x" * 50000) + '"}', encoding="utf-8")
+
+            for label, cmd in targets:
+                with self.subTest(impl=label):
+                    sdir = tdir / f"state-{label}"
+                    env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir), "AGY_CONTEXT_GUARD_DEDUP_SEC": "60"}
+                    # EndLine-only <= 250 must be allowed as 1..50 without clamping to 1..200
+                    res_end = call_hook(
+                        cmd,
+                        json.dumps({"conversationId": "s1", "toolCall": {"name": "read_file", "args": {"Path": str(big), "EndLine": 50}}}),
+                        env_extra=env,
+                    )
+                    self.assertEqual(res_end.get("decision"), "allow", msg=f"{label}: {res_end}")
+                    self.assertIsNone(res_end.get("overwrite"), msg=f"{label}: EndLine=50 should not expand to 1-200")
+
+                    # Invalid EndLine-only (0) must be denied
+                    res_bad_end = call_hook(
+                        cmd,
+                        json.dumps({"conversationId": "s1", "toolCall": {"name": "read_file", "args": {"Path": str(big), "EndLine": 0}}}),
+                        env_extra=env,
+                    )
+                    self.assertEqual(res_bad_end.get("decision"), "deny", msg=f"{label}: {res_bad_end}")
+
+                    # ByteOffset > 0 pagination on huge file must be allowed and deduplicated per offset
+                    p_bo1 = json.dumps({"conversationId": "s1", "toolCall": {"name": "read_file", "args": {"Path": str(minified), "StartLine": 1, "EndLine": 1, "ByteOffset": 32768}}})
+                    p_bo2 = json.dumps({"conversationId": "s1", "toolCall": {"name": "read_file", "args": {"Path": str(minified), "StartLine": 1, "EndLine": 1, "ByteOffset": 65536}}})
+                    self.assertEqual(call_hook(cmd, p_bo1, env_extra=env).get("decision"), "allow")
+                    self.assertEqual(call_hook(cmd, p_bo2, env_extra=env).get("decision"), "allow")
+                    self.assertEqual(call_hook(cmd, p_bo1, env_extra=env).get("decision"), "deny")
+
+    def test_invalid_env_vars_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            small = Path(td) / "a.py"
+            small.write_text("x = 1\n", encoding="utf-8")
+            payload = json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(small)}}})
+            bad_env = {
+                "AGY_CONTEXT_GUARD_DATA_DIR": td,
+                "AGY_CONTEXT_GUARD_MAX_LINES": "not-a-number",
+                "AGY_CONTEXT_GUARD_MAX_BYTES": "",
+                "AGY_CONTEXT_GUARD_DEDUP_SEC": "abc",
+                "AGY_CONTEXT_GUARD_IMAGE_KB": "xyz",
+            }
+            res = call_hook([sys.executable, str(PY_GUARD)], payload, env_extra=bad_env)
+            self.assertEqual(res.get("decision"), "allow")
+
+            ctrl = subprocess.run(
+                [sys.executable, str(SCRIPTS / "control.py"), "status", "--json"],
+                capture_output=True, text=True, check=True, env={**os.environ, **bad_env},
+            )
+            data = json.loads(ctrl.stdout)
+            self.assertEqual(data["config"]["max_lines"], 250)
+            self.assertEqual(data["config"]["max_bytes"], 32768)
+
+    def test_control_state_dir_discovers_installed_plugin_data_and_skips_corrupt_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ghome = Path(td) / ".gemini"
+            pdata = ghome / "antigravity-cli" / "plugin_data" / "agy-tune"
+            pdata.mkdir(parents=True)
+            (pdata / "events.jsonl").write_text('{"ts":1,"action":"clamp","file":"real.py","start":1,"end":200,"reason":"ok"}\n', encoding="utf-8")
+            (pdata / "tuning-ledger.jsonl").write_text(
+                'not-valid-json\n{"ts":1,"iso":"2026-12-04T00:00:00+0800","lever":"a","verdict":"keep","reason":"ok"}\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.pop("AGY_CONTEXT_GUARD_DATA_DIR", None)
+            env.pop("PLUGIN_DATA", None)
+            env.pop("AGY_TUNE_LEDGER_FILE", None)
+            env["AGY_HOME"] = str(ghome)
+
+            st = subprocess.run(
+                [sys.executable, str(SCRIPTS / "control.py"), "status", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            st_data = json.loads(st.stdout)
+            self.assertEqual(Path(st_data["state_dir"]).resolve(), pdata.resolve())
+            self.assertEqual(st_data["event_counts"]["clamp"], 1)
+
+            lg = subprocess.run(
+                [sys.executable, str(SCRIPTS / "control.py"), "ledger", "show", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            lg_data = json.loads(lg.stdout)
+            self.assertEqual(len(lg_data["entries"]), 1)
+            self.assertEqual(lg_data["entries"][0]["lever"], "a")
+
+    def test_session_start_workspace_paths_and_git_head_no_subprocess_for_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "demo-proj"
+            ws.mkdir()
+            (ws / ".git").mkdir()
+            (ws / ".git" / "HEAD").write_text("ref: refs/heads/feat/fast-start\n", encoding="utf-8")
+            (ws / "package.json").write_text('{"scripts":{"build":"vite"}}\n', encoding="utf-8")
+            for i in range(40):
+                (ws / f"dir_{i:02d}_long_name_padding").mkdir()
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "session_start.py")],
+                input=json.dumps({"workspacePaths": [str(ws)]}).encode("utf-8"),
+                capture_output=True, check=True,
+            )
+            data = json.loads(proc.stdout.decode("utf-8"))
+            msg = data["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("project=demo-proj", msg)
+            self.assertIn("git: feat/fast-start", msg)
+            self.assertIn("manifests: npm: build", msg)
+            self.assertLess(msg.index("manifests:"), msg.index("tree:"))
+
+    def test_doctor_floor_does_not_cross_offset_bloated_rules(self) -> None:
+        sys.path.insert(0, str(SCRIPTS))
+        import doctor
+        floors = doctor.compute_floors({"rules_tokens_est": 1800, "skills_tokens_est": 0}, [], [])
+        self.assertFalse(floors["at_practical_floor"])
+        self.assertEqual(floors["rules_tokens"]["reclaimable"], 1400)
+
+    def test_audit_skips_corrupted_jsonl_lines_without_dropping_session(self) -> None:
+        sys.path.insert(0, str(SCRIPTS))
+        import audit_context_bloat as acb
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "transcript.jsonl"
+            fp.write_text(
+                '{"type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:00Z","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100,"tool_calls":[]}\n'
+                '{corrupted truncated line\n'
+                '{"type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:10Z","input_tokens":1200,"cache_read_tokens":2200,"output_tokens":150,"tool_calls":[]}\n',
+                encoding="utf-8",
+            )
+            res = acb.analyze_transcript(str(fp), since="2026-12-01")
+            self.assertIsNotNone(res)
+            self.assertEqual(res["turns"], 2)
+            self.assertEqual(res["input_tokens"], 2200)
 
 
 if __name__ == "__main__":

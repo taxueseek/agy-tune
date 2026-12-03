@@ -391,7 +391,8 @@ def compute_floors(
     mcp_b = _entry(mcp_zombies, FLOOR_MCP_ZOMBIES)
 
     at_floor = (
-        total_b["reclaimable"] == 0
+        rules_b["reclaimable"] == 0
+        and skills_b["reclaimable"] == 0
         and hook_b["reclaimable"] == 0
         and mcp_b["reclaimable"] == 0
     )

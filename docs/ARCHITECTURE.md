@@ -31,18 +31,21 @@ In real-world `agy` CLI and Antigravity Desktop sessions, five compounding bottl
 ```mermaid
 flowchart LR
   User["User / Agent Session"] --> Rules["rules/AGENTS.md\n(Soft Prevention)"]
-  User --> Hook["hooks.json -> run-guard.sh\n(Hard PreToolUse Guard)"]
-  Hook --> Native["bin/context-guard\n(Native C99, ~7ms)"]
-  Hook -. fallback .-> Py["scripts/context_guard.py\n(Stdlib Python 3)"]
-  User --> Skill["skills/agy-tune/SKILL.md\n(Audit & Optimize Workflow)"]
-  Skill --> Doctor["scripts/doctor.py\n(MCP / Prefix / Hook / State)"]
-  Skill --> Audit["scripts/audit_context_bloat.py\n(Transcript Telemetry)"]
+  User --> Hook["hooks.json -> direct exec\n(Hard PreToolUse Guard)"]
+  Hook --> Native["bin/context-guard\n(Native C99, ~2.2ms)"]
+  Hook -. fallback .-> Py["scripts/run-guard.sh -> context_guard.py\n(Stdlib Python 3)"]
+  User --> Start["hooks.json -> session_start.py\n(SessionStart Snapshot <=1.2 KB)"]
+  User --> Skill["skills/agy-tune/SKILL.md\n(Audit, Bench & Ledger Workflow)"]
+  Skill --> Doctor["scripts/doctor.py\n(MCP / Prefix / Floors / Hooks)"]
+  Skill --> Audit["scripts/audit_context_bloat.py\n(Streaming Transcript Audit)"]
+  Skill --> Bench["scripts/bench.py + control.py\n(Interleaved A/B + Ledger)"]
 ```
 
 - **Soft Layer (`rules/AGENTS.md`)**: Guides the model to locate symbols with `rg -n` / `git ls-files` first and read 150–200 line slices. In A/B testing, the rule layer alone eliminates nearly all violations proactively.
-- **Hard Guard (`hooks.json` + `run-guard.sh`)**: Enforces a 250-line cap, a 32 KB byte cap on both unbounded and ranged reads (early-stopping scan when `st_size > 32 KB`), `StartLine <= EndLine` validation, structured `Next:` handoff hints on deny, a session-isolated 60-second unchanged duplicate-range read guard protected by non-blocking `flock` (fail-open on contention; supports `ANTIGRAVITY_CONVERSATION_ID`), a `<0.05 ms` `paused` sentinel for instant pause/resume without restarting, and exception-only 256 KB rotating `events.jsonl` telemetry (`allow` fast-path writes zero bytes). In default `clamp` mode (`AGY_CONTEXT_GUARD_MODE=clamp`), safe oversized line requests are rewritten in-place to 200-line slices via Antigravity's native `overwrite` contract. Binary/media extensions and parse/IO errors always fail open (`allow`).
-- **Zero-Dependency Portability & Control Plane**: `hooks.json` uses `./scripts/run-guard.sh` (explicitly probing `/opt/homebrew/bin/python3` and `/usr/local/bin/python3` for restricted desktop `PATH`s). `skills/agy-tune/scripts/run.py` self-locates plugin scripts regardless of installation path, and `scripts/control.py` exposes `status` / `pause` / `resume`. `scripts/smoke.sh` verifies both C and Python paths under `PATH=/usr/bin:/bin`.
-- **Self-Audit & Optimization (`skills/agy-tune/SKILL.md` + `doctor.py` + `audit_context_bloat.py`)**: Lets any user inspect their own Antigravity environment with full-root prefix accounting, per-tool output attribution, `context-guard` clamp/deny telemetry, `--agent` compact JSON contracts, and safe, reversible proposals. Deduplication cache prefers Antigravity's `PLUGIN_DATA` directory when injected, falling back to `TMPDIR`.
+- **Hard Guard (`hooks.json` + `bin/context-guard` / `run-guard.sh`)**: `hooks.json` directly `exec`s `./bin/context-guard` inside Antigravity's outer `sh -c` (saving an extra `/bin/sh` fork; falling back seamlessly to `run-guard.sh` -> stdlib Python 3). Enforces a 250-line cap, a 32 KB byte cap on both unbounded and ranged reads (honoring `EndLine`-only slices and `ByteOffset` pagination), `StartLine <= EndLine` validation, structured `Next:` handoff hints (with opt-in `AGY_CONTEXT_GUARD_OUTLINE=1` UTF-8-safe `ast-grep outline` on deny), a session-isolated 60-second unchanged duplicate-range read guard protected by non-blocking `flock`, a `<0.05 ms` `paused` sentinel, long-context image read circuit-breaking (`AGY_CONTEXT_GUARD_IMAGE_KB=400`), and exception-only 256 KB rotating `events.jsonl` telemetry. In default `clamp` mode (`AGY_CONTEXT_GUARD_MODE=clamp`), safe oversized line requests are rewritten in-place to 200-line slices via Antigravity's native `overwrite` contract.
+- **SessionStart Snapshot (`scripts/session_start.py`)**: Resolves `workspacePaths` per Antigravity's `SessionStart` hook contract, reads `.git/HEAD` directly (`<0.1 ms`, zero fork) plus bounded tracked-only `git status`, prioritizes `manifests:` before `tree:`, and stays under 1.2 KB with fail-open `{}` semantics under restricted Desktop `PATH`s.
+- **Zero-Dependency Portability & Control Plane**: `skills/agy-tune/scripts/run.py` self-locates plugin scripts (and falls back to `$AGY_HOME/config/plugins/agy-tune` in standalone skill mode). `scripts/control.py` resolves `$AGY_CONTEXT_GUARD_DATA_DIR` -> `$PLUGIN_DATA` -> `$AGY_HOME/antigravity-cli/plugin_data/agy-tune` -> `$TMPDIR/agy-tune-data-<uid>` so CLI/Skill `status`/`pause`/`resume`/`ledger` stay synchronized with live hooks.
+- **Self-Audit, Floors & Interleaved A/B (`doctor.py` + `audit_context_bloat.py` + `bench.py`)**: Computes practical floor headroom (per-dimension, no cross-offsetting), streams `transcript.jsonl` with `mtime` pre-filtering and corrupted-line tolerance, and runs `control -> candidate -> control` interleaved A/B benchmarks with mandatory correctness gates and experiment ledger plateau detection.
 
 ## 3. Sanitized Benchmark Summary (macOS arm64, `agy 1.5.14`)
 

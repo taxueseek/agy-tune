@@ -28,6 +28,11 @@ def _fail_open() -> int:
 
 
 def _resolve_cwd(payload: dict) -> str:
+    ws_paths = payload.get("workspacePaths") or payload.get("workspace_paths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                return os.path.abspath(item.strip())
     for key in ("cwd", "workspace", "workspacePath", "workspace_path", "root"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
@@ -45,26 +50,56 @@ def _is_unsafe_root(cwd: str) -> bool:
     return False
 
 
+def _read_git_branch(cwd: str) -> str:
+    """Read current branch directly from .git/HEAD (<0.1ms, zero subprocess)."""
+    cur = cwd
+    for _ in range(6):
+        dot_git = os.path.join(cur, ".git")
+        git_dir = ""
+        if os.path.isdir(dot_git):
+            git_dir = dot_git
+        elif os.path.isfile(dot_git):
+            try:
+                with open(dot_git, "r", encoding="utf-8", errors="ignore") as fh:
+                    first = fh.readline().strip()
+                if first.startswith("gitdir:"):
+                    rel = first[7:].strip()
+                    git_dir = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(cur, rel))
+            except OSError:
+                return ""
+        if git_dir:
+            head_path = os.path.join(git_dir, "HEAD")
+            try:
+                with open(head_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    head = fh.readline().strip()
+                if head.startswith("ref: refs/heads/"):
+                    return head[16:] or "HEAD"
+                if head.startswith("ref: "):
+                    return head[5:] or "HEAD"
+                return head[:12] if head else "HEAD"
+            except OSError:
+                return ""
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
 def _git_summary(cwd: str, deadline: float) -> str:
-    rem = max(0.05, deadline - time.monotonic())
+    branch = _read_git_branch(cwd)
+    if not branch:
+        return ""
+    rem = deadline - time.monotonic()
+    if rem <= 0.02:
+        return f"git: {branch}"
     try:
-        br = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        st = subprocess.run(
+            ["git", "status", "--short", "--untracked-files=no"],
             cwd=cwd,
             capture_output=True,
             text=True,
             timeout=min(0.08, rem),
-        )
-        if br.returncode != 0:
-            return ""
-        branch = br.stdout.strip() or "HEAD"
-        rem = max(0.04, deadline - time.monotonic())
-        st = subprocess.run(
-            ["git", "status", "--short", "--untracked-files=normal"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=min(0.10, rem),
         )
         if st.returncode != 0:
             return f"git: {branch}"
@@ -75,13 +110,14 @@ def _git_summary(cwd: str, deadline: float) -> str:
         extra = f" (+{len(lines) - 5} more)" if len(lines) > 5 else ""
         return f"git: {branch} (dirty={len(lines)}: {sample}{extra})"
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return f"git: {branch}"
 
 
 def _tree_summary(cwd: str, deadline: float) -> str:
     items: list[str] = []
     try:
-        entries = sorted(os.scandir(cwd), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name))
+        with os.scandir(cwd) as it:
+            entries = sorted(it, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name))
     except OSError:
         return ""
     for ent in entries:
@@ -93,7 +129,8 @@ def _tree_summary(cwd: str, deadline: float) -> str:
         if ent.is_dir(follow_symlinks=False):
             sub_items: list[str] = []
             try:
-                subs = sorted(os.scandir(ent.path), key=lambda s: s.name)
+                with os.scandir(ent.path) as sub_it:
+                    subs = sorted(sub_it, key=lambda s: s.name)
                 for sub in subs:
                     if sub.name in SKIP_DIRS or sub.name.startswith("."):
                         continue
@@ -133,13 +170,13 @@ def build_snapshot(cwd: str) -> str:
     git_line = _git_summary(cwd, deadline)
     if git_line:
         parts.append(git_line)
+    scripts_line = _scripts_summary(cwd)
+    if scripts_line:
+        parts.append(scripts_line)
     if time.monotonic() < deadline:
         tree_line = _tree_summary(cwd, deadline)
         if tree_line:
             parts.append(tree_line)
-    scripts_line = _scripts_summary(cwd)
-    if scripts_line:
-        parts.append(scripts_line)
 
     text = "\n".join(parts)
     encoded = text.encode("utf-8")

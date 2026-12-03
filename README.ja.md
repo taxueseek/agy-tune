@@ -89,11 +89,19 @@ npx -y agy-tune status
 npx -y agy-tune pause
 npx -y agy-tune resume
 
-# 3. 環境診断（ゾンビ MCP、静的プレフィックス量、重複スキル、フック状態）
+# 3. 環境診断と実測下限ヘッドルーム（ゾンビ MCP、静的プレフィックス量、重複スキル、フック状態）
 npx -y agy-tune doctor --workspace "$PWD"
 
 # 4. 過去セッションのコンテキスト肥大化・キャッシュヒット率・推移を監査
 npx -y agy-tune audit --since 2026-11-01
+
+# 5. 正当性ゲート付きインターリーブ A/B ベンチマーク（ローカルガード / エンドツーエンド `agy -p`）
+npx -y agy-tune bench guard --samples 7
+npx -y agy-tune bench agy --samples 3 --control-args "--effort low" --candidate-args "--effort medium"
+
+# 6. チューニング実験台帳の記録・参照・プラトー検知
+npx -y agy-tune ledger show
+npx -y agy-tune ledger add --lever "trim-heavy-desc" --verdict keep --delta-tokens -420 --reason "4 件の冗長な SKILL.md 説明を圧縮"
 ```
 
 ---
@@ -108,7 +116,9 @@ npx -y agy-tune audit --since 2026-11-01
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 長文セッション時の画像読み込み遮断しきい値（`transcript.jsonl` の KB、`0` で無効） |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | 上限超過時の動作：`clamp`（デフォルト、200 行へ自動クランプして即許可）または `deny`（拒否） |
 | `AGY_CONTEXT_GUARD_OUTLINE` | `0` | オプションのスローパス拡張（`1` で有効化）：大きなソースコードの拒否時にローカル `ast-grep`（>= 0.51）があれば、`<=1600 B` のシンボル行番号一覧を 200 ms 上限で拒否理由へ直接埋め込み（未導入時は自動フォールバック） |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | `paused` センチネル・重複キャッシュ・`events.jsonl` の保存先を上書き |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | `paused` センチネル・重複キャッシュ・`events.jsonl`・`tuning-ledger.jsonl` の保存先を上書き（既定: `PLUGIN_DATA` → `$AGY_HOME/antigravity-cli/plugin_data/agy-tune` → `$TMPDIR/agy-tune-data-<uid>`） |
+| `AGY_TUNE_LEDGER_FILE` | `<DATA_DIR>/tuning-ledger.jsonl` | チューニング実験台帳 JSONL の明示パス |
+| `AGY_SESSION_START_DISABLED` | `0` | `1` を設定すると `SessionStart` ワークスペーススナップショット注入を無効化 |
 | `AGY_HOME` | `~/.gemini` | `doctor.py` / `audit_context_bloat.py` の診断ルートディレクトリを上書き |
 
 ---

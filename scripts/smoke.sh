@@ -63,4 +63,28 @@ case "$OUT_PY" in
   *) echo "smoke FAIL: Python fallback under restricted PATH failed: $OUT_PY" >&2; exit 1 ;;
 esac
 
-echo "agy-tune smoke: OK (native + fallback + pause/resume/status under restricted PATH)"
+# 5. Verify actual hooks.json PreToolUse & SessionStart commands under restricted PATH
+HOOK_PRE_CMD=$(python3 -c 'import json; d=json.load(open("'"$ROOT_DIR"'/hooks.json")); print(d["agy-tune-context-guard"]["PreToolUse"][0]["hooks"][0]["command"])')
+OUT_HOOK_PRE=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/hook-data" sh -c "$HOOK_PRE_CMD" <<EOF
+$PAYLOAD
+EOF
+)
+case "$OUT_HOOK_PRE" in
+  *'"overwrite":{"StartLine":1,"EndLine":200}'*|*'"overwrite": {"StartLine": 1, "EndLine": 200}'*) ;;
+  *) echo "smoke FAIL: hooks.json PreToolUse command failed: $OUT_HOOK_PRE" >&2; exit 1 ;;
+esac
+
+HOOK_START_CMD=$(python3 -c 'import json; d=json.load(open("'"$ROOT_DIR"'/hooks.json")); print(d["agy-tune-session-snapshot"]["SessionStart"][0]["command"])')
+WS_DIR="$TMP_DIR/ws"
+mkdir -p "$WS_DIR"
+printf '{"scripts":{"test":"echo ok"}}\n' > "$WS_DIR/package.json"
+OUT_HOOK_START=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" sh -c "$HOOK_START_CMD" <<EOF
+{"workspacePaths":["$WS_DIR"]}
+EOF
+)
+case "$OUT_HOOK_START" in
+  *'[agy-tune snapshot] project=ws'*'manifests: npm: test'*) ;;
+  *) echo "smoke FAIL: hooks.json SessionStart command failed: $OUT_HOOK_START" >&2; exit 1 ;;
+esac
+
+echo "agy-tune smoke: OK (native + fallback + hooks.json PreToolUse/SessionStart + pause/resume/status under restricted PATH)"

@@ -43,20 +43,27 @@ def _to_int(val: object) -> int | None:
         return None
 
 
-def analyze_transcript(fp: str) -> dict | None:
+def _iter_jsonl(fp: str):
     try:
-        with open(fp, "r", encoding="utf-8") as fh:
-            objs = [json.loads(line) for line in fh if line.strip()]
-    except Exception:
-        return None
-    if not objs:
-        return None
+        fh = open(fp, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with fh:
+        for raw_line in fh:
+            if not raw_line.strip():
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
 
+
+def analyze_transcript(fp: str, since: str | None = None) -> dict | None:
     parts = Path(fp).parts
     conv_id = parts[parts.index("brain") + 1] if "brain" in parts else Path(fp).parent.name
-    first_ts = next((o.get("created_at") for o in objs if o.get("created_at")), "")
-    if not first_ts:
-        return None
+    first_ts = ""
 
     first_turn_ctx = 0
     has_edit = False
@@ -85,7 +92,11 @@ def analyze_transcript(fp: str) -> dict | None:
     pending_tools: list[tuple[str, str]] = []
     last_denied_paths: set[str] = set()
 
-    for obj in objs:
+    for obj in _iter_jsonl(fp):
+        if not first_ts and obj.get("created_at"):
+            first_ts = str(obj.get("created_at"))
+            if since and first_ts[:10] < since:
+                return None
         t = obj.get("type")
         if t == "SYSTEM_MESSAGE":
             if "work efficiently" in (obj.get("content") or "").lower():
@@ -176,6 +187,8 @@ def analyze_transcript(fp: str) -> dict | None:
             if "output was truncated due to being too long" in content or ".system_generated/steps/" in content:
                 output_spills += 1
 
+    if not first_ts:
+        return None
     return {
         "conv_id": conv_id[:8],
         "date": first_ts[:10],
@@ -214,9 +227,21 @@ def main() -> int:
 
     ghome = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
     pattern = str(ghome / "antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl")
+    since_mtime_cutoff: float | None = None
+    try:
+        since_mtime_cutoff = datetime.strptime(args.since, "%Y-%m-%d").timestamp() - 86400.0
+    except ValueError:
+        since_mtime_cutoff = None
+
     rows = []
     for fp in sorted(glob.glob(pattern)):
-        item = analyze_transcript(fp)
+        if since_mtime_cutoff is not None:
+            try:
+                if os.path.getmtime(fp) < since_mtime_cutoff:
+                    continue
+            except OSError:
+                continue
+        item = analyze_transcript(fp, since=args.since)
         if item and item["date"] >= args.since:
             rows.append(item)
 

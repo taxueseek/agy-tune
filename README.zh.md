@@ -87,11 +87,19 @@ npx -y agy-tune status
 npx -y agy-tune pause
 npx -y agy-tune resume
 
-# 3. 环境体检（假禁用 MCP、静态前缀 Token、重复 Skills、Hook 状态）
+# 3. 环境体检与实际下界余量（假禁用 MCP、静态前缀 Token、重复 Skills、Hook 状态）
 npx -y agy-tune doctor --workspace "$PWD"
 
 # 4. 审计历史会话上下文膨胀、工具输出占比与前后周期趋势
 npx -y agy-tune audit --since 2026-11-01
+
+# 5. 运行带正确性门控的交错 A/B 基准测试（本地守卫或端到端 `agy -p`）
+npx -y agy-tune bench guard --samples 7
+npx -y agy-tune bench agy --samples 3 --control-args "--effort low" --candidate-args "--effort medium"
+
+# 6. 记录或查看调优实验账本、负向结果与平台期检测
+npx -y agy-tune ledger show
+npx -y agy-tune ledger add --lever "trim-heavy-desc" --verdict keep --delta-tokens -420 --reason "精简 4 个冗长 SKILL.md 描述"
 ```
 
 在 Antigravity 对话中也可直接点选插件面板的推荐提示词，或直接说「检查 agy-tune 状态」「暂时暂停 agy-tune 守卫」「用 agy-tune 检查并优化当前环境」。内置 Skill 通过自定位入口 `skills/agy-tune/scripts/run.py` 执行，不依赖固定安装目录。
@@ -108,7 +116,9 @@ npx -y agy-tune audit --since 2026-11-01
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 长上下文读图熔断阈值（`transcript.jsonl` 达该 KB 阈值后禁止主会话直接 `read_file` 图片，防 Prompt Cache 失效；`0` 关闭） |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | 超行处理模式：`clamp`（默认，通过 Antigravity 原生 `overwrite` 自动钳位至 200 行并当场放行，省 1 轮重试推理）；`deny`（硬拦截） |
 | `AGY_CONTEXT_GUARD_OUTLINE` | `0` | 可选慢路径增强（设为 `1` 开启）：源码大文件触发拦截且本机装有 `ast-grep`（>= 0.51）时，在 200 ms 超时预算内自动将 `<=1600 B` 带行号符号目录内联进拦截提示（零依赖，未装自动降级） |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused` 哨兵、去重缓存与 `events.jsonl` 的落盘目录（默认依次取 `PLUGIN_DATA`、`$TMPDIR/agy-tune-data-<uid>`） |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused` 哨兵、去重缓存、`events.jsonl` 与 `tuning-ledger.jsonl` 的落盘目录（默认依次取 `PLUGIN_DATA`、`$AGY_HOME/antigravity-cli/plugin_data/agy-tune`、`$TMPDIR/agy-tune-data-<uid>`） |
+| `AGY_TUNE_LEDGER_FILE` | `<DATA_DIR>/tuning-ledger.jsonl` | 显式指定调优实验账本 JSONL 文件路径 |
+| `AGY_SESSION_START_DISABLED` | `0` | 设为 `1` 可关闭 `SessionStart` 工作区快照注入 |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
 
 ---

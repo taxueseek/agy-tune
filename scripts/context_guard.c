@@ -497,7 +497,7 @@ static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_ca
         }
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[1]);
-        char *argv[] = {bin_path, "outline", (char *)file_path, NULL};
+        char *argv[] = {bin_path, "outline", "--", (char *)file_path, NULL};
         execv(bin_path, argv);
         _exit(127);
     }
@@ -509,13 +509,12 @@ static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_ca
     size_t limit = (OUTLINE_MAX_BYTES < out_cap - 16) ? OUTLINE_MAX_BYTES : (out_cap - 16);
     size_t got = 0;
     bool truncated = false;
-    bool timed_out = false;
+    bool eof_seen = false;
     long long deadline = now_ms() + OUTLINE_TIMEOUT_MS;
 
     for (;;) {
         long long rem = deadline - now_ms();
         if (rem <= 0) {
-            timed_out = true;
             break;
         }
         struct pollfd pfd;
@@ -524,7 +523,6 @@ static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_ca
         pfd.revents = 0;
         int pr = poll(&pfd, 1, (int)rem);
         if (pr == 0) {
-            timed_out = true;
             break;
         }
         if (pr < 0) {
@@ -543,6 +541,7 @@ static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_ca
                 truncated = true;
             }
         } else if (n == 0) {
+            eof_seen = true;
             break;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             break;
@@ -551,13 +550,25 @@ static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_ca
     close(pipefd[0]);
 
     int status = 0;
-    if (timed_out) {
+    if (!eof_seen) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
         return false;
     }
     if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return false;
+    }
+    if (truncated && got > 0) {
+        size_t back = 0;
+        while (got > 0 && back < 4 && ((unsigned char)out[got - 1] & 0xC0) == 0x80) {
+            got--;
+            back++;
+        }
+        if (got > 0 && ((unsigned char)out[got - 1] & 0xC0) == 0xC0) {
+            unsigned char lead = (unsigned char)out[got - 1];
+            size_t expected = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
+            if (back + 1 < expected) got--;
+        }
     }
     while (got > 0 && isspace((unsigned char)out[got - 1])) got--;
     if (got == 0) return false;
@@ -922,12 +933,27 @@ int main(void) {
     long clamp_lines = (max_lines < DEFAULT_CLAMP_LINES) ? max_lines : DEFAULT_CLAMP_LINES;
     bool clamp_mode = is_clamp_mode();
 
-    long start = 0, end = 0;
+    long start = 0, end = 0, byte_offset = 0;
     bool has_start = parse_opt_int(find_obj_key(args, "StartLine"), &start);
     bool has_end = parse_opt_int(find_obj_key(args, "EndLine"), &end);
+    bool has_bo = parse_opt_int(find_obj_key(args, "ByteOffset"), &byte_offset);
+    bool has_byte_offset = has_bo && byte_offset > 0;
+    if (!has_start && has_end) {
+        start = 1;
+        has_start = true;
+    }
 
     char session[128];
     extract_session_key(raw, session, sizeof(session));
+    if (has_byte_offset) {
+        char suffix[32];
+        snprintf(suffix, sizeof(suffix), "#bo=%ld", byte_offset);
+        size_t slen = strlen(suffix);
+        size_t max_base = (sizeof(session) - 1 > slen) ? (sizeof(session) - 1 - slen) : 0;
+        size_t base_len = strlen(session);
+        if (base_len > max_base) base_len = max_base;
+        memcpy(session + base_len, suffix, slen + 1);
+    }
 
     char reason[3072];
     const char *bname = base_name(path);
@@ -958,7 +984,7 @@ int main(void) {
             eff_end = start + clamp_lines - 1;
             was_clamped = true;
         }
-        if ((long long)st.st_size > (long long)max_bytes) {
+        if (!has_byte_offset && (long long)st.st_size > (long long)max_bytes) {
             bool bio_err = false;
             long slice_bytes = range_bytes_up_to(path, start, eff_end, max_bytes, &bio_err);
             if (!bio_err && slice_bytes > max_bytes) {
@@ -998,7 +1024,7 @@ int main(void) {
 
     long effective_start = (has_start && start > 1) ? start : 1;
 
-    if (effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
+    if (!has_byte_offset && effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
         if (!clamp_mode) {
             snprintf(reason, sizeof(reason),
                      "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read).",
@@ -1053,7 +1079,7 @@ int main(void) {
             return 0;
         }
         long clamped_end = effective_start + clamp_lines - 1;
-        if ((long long)st.st_size > (long long)max_bytes) {
+        if (!has_byte_offset && (long long)st.st_size > (long long)max_bytes) {
             bool bio_err = false;
             long slice_bytes = range_bytes_up_to(path, effective_start, clamped_end, max_bytes, &bio_err);
             if (!bio_err && slice_bytes > max_bytes) {
@@ -1079,7 +1105,7 @@ int main(void) {
     }
 
     long effective_end = (lines > effective_start) ? lines : effective_start;
-    if (effective_start > 1 && (long long)st.st_size > (long long)max_bytes) {
+    if (!has_byte_offset && effective_start > 1 && (long long)st.st_size > (long long)max_bytes) {
         bool bio_err = false;
         long slice_bytes = range_bytes_up_to(path, effective_start, effective_end, max_bytes, &bio_err);
         if (!bio_err && slice_bytes > max_bytes) {

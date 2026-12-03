@@ -15,6 +15,17 @@ VALID_VERDICTS = ("keep", "reject", "baseline")
 PLATEAU_WINDOW = 3
 
 
+def _env_int(name: str, default: int, min_val: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return val if val >= min_val else default
+
+
 def state_dir(create: bool = False) -> Path:
     override = os.environ.get("AGY_CONTEXT_GUARD_DATA_DIR", "").strip()
     if override:
@@ -24,8 +35,13 @@ def state_dir(create: bool = False) -> Path:
         if plugin_data:
             base = Path(plugin_data).expanduser()
         else:
-            uid = os.getuid() if hasattr(os, "getuid") else 0
-            base = Path(tempfile.gettempdir()) / f"agy-tune-data-{uid}"
+            agy_home = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
+            installed_data = agy_home / "antigravity-cli" / "plugin_data" / "agy-tune"
+            if installed_data.is_dir() or installed_data.parent.is_dir():
+                base = installed_data
+            else:
+                uid = os.getuid() if hasattr(os, "getuid") else 0
+                base = Path(tempfile.gettempdir()) / f"agy-tune-data-{uid}"
     if create:
         base.mkdir(parents=True, exist_ok=True)
     return base
@@ -99,10 +115,12 @@ def cmd_status(tail: int, as_json: bool, as_agent: bool) -> int:
         "native_binary": str(native_bin) if native_ready else None,
         "state_dir": str(sdir),
         "config": {
-            "mode": os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower(),
-            "max_lines": int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250")),
-            "max_bytes": int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768")),
-            "dedup_sec": int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60")),
+            "mode": os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() or "clamp",
+            "max_lines": _env_int("AGY_CONTEXT_GUARD_MAX_LINES", 250, min_val=1),
+            "max_bytes": _env_int("AGY_CONTEXT_GUARD_MAX_BYTES", 32768, min_val=1),
+            "dedup_sec": _env_int("AGY_CONTEXT_GUARD_DEDUP_SEC", 60, min_val=0),
+            "image_kb": _env_int("AGY_CONTEXT_GUARD_IMAGE_KB", 400, min_val=0),
+            "outline": os.environ.get("AGY_CONTEXT_GUARD_OUTLINE", "0").strip().lower() in {"1", "true", "yes", "on"},
         },
         "event_counts": counts,
         "recent_events": recent,
@@ -160,7 +178,10 @@ def read_ledger(path: Path) -> list[dict]:
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not raw.strip():
             continue
-        item = json.loads(raw)
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
         if isinstance(item, dict):
             entries.append(item)
     return entries

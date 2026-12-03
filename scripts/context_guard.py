@@ -22,11 +22,22 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
-MAX_LINES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_LINES", "250"))
+def _env_int(name: str, default: int, min_val: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return val if val >= min_val else default
+
+
+MAX_LINES = _env_int("AGY_CONTEXT_GUARD_MAX_LINES", 250, min_val=1)
 CLAMP_LINES = min(MAX_LINES, 200)
-MAX_BYTES = int(os.environ.get("AGY_CONTEXT_GUARD_MAX_BYTES", "32768"))
-DEDUP_SEC = int(os.environ.get("AGY_CONTEXT_GUARD_DEDUP_SEC", "60"))
-IMAGE_KB = int(os.environ.get("AGY_CONTEXT_GUARD_IMAGE_KB", "400"))
+MAX_BYTES = _env_int("AGY_CONTEXT_GUARD_MAX_BYTES", 32768, min_val=1)
+DEDUP_SEC = _env_int("AGY_CONTEXT_GUARD_DEDUP_SEC", 60, min_val=0)
+IMAGE_KB = _env_int("AGY_CONTEXT_GUARD_IMAGE_KB", 400, min_val=0)
 CLAMP_MODE = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
 OUTLINE_ENABLED = os.environ.get("AGY_CONTEXT_GUARD_OUTLINE", "0").strip().lower() in {"1", "true", "yes", "on"}
 OUTLINE_MAX_BYTES = 1600
@@ -55,14 +66,20 @@ def _to_int(val: object) -> int | None:
         return None
 
 
-def _count_lines(path: str, limit: int) -> int:
+def _scan_lines_and_bytes(
+    path: str, start_line: int, line_limit: int, byte_end_line: int, max_bytes: int
+) -> tuple[int, int]:
+    """Single-pass scan counting lines up to line_limit and bytes in [start_line, byte_end_line]."""
     count = 0
+    total_bytes = 0
     with open(path, "rb") as fh:
-        for _ in fh:
+        for chunk in fh:
             count += 1
-            if count > limit:
-                return count
-    return count
+            if start_line <= count <= byte_end_line and total_bytes <= max_bytes:
+                total_bytes += len(chunk)
+            if count > line_limit and (count > byte_end_line or total_bytes > max_bytes):
+                return count, total_bytes
+    return count, total_bytes
 
 
 def _range_bytes_up_to(path: str, start_line: int, end_line: int, max_bytes: int) -> int:
@@ -257,7 +274,7 @@ def _run_ast_grep_outline(path: str) -> str:
         return ""
     try:
         proc = subprocess.run(
-            [binary, "outline", path],
+            [binary, "outline", "--", path],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=OUTLINE_TIMEOUT_SEC,
@@ -341,8 +358,15 @@ def evaluate(payload: dict) -> dict:
 
     start = _to_int(args.get("StartLine"))
     end = _to_int(args.get("EndLine"))
+    byte_offset = _to_int(args.get("ByteOffset"))
+    has_byte_offset = byte_offset is not None and byte_offset > 0
+    if start is None and end is not None:
+        start = 1
     bname = os.path.basename(path)
     session = _extract_session_key(payload)
+    if has_byte_offset:
+        suffix = f"#bo={byte_offset}"
+        session = f"{session[:127 - len(suffix)]}{suffix}"
 
     if start is not None and end is not None:
         if start < 1 or end < start:
@@ -363,7 +387,7 @@ def evaluate(payload: dict) -> dict:
                 )
             eff_end = start + CLAMP_LINES - 1
             was_clamped = True
-        if size > MAX_BYTES:
+        if not has_byte_offset and size > MAX_BYTES:
             try:
                 slice_bytes = _range_bytes_up_to(path, start, eff_end, MAX_BYTES)
             except OSError:
@@ -391,7 +415,7 @@ def evaluate(payload: dict) -> dict:
 
     effective_start = start if (start is not None and start > 1) else 1
     try:
-        if effective_start == 1 and size > MAX_BYTES:
+        if not has_byte_offset and effective_start == 1 and size > MAX_BYTES:
             if not CLAMP_MODE:
                 return _deny(
                     bname, 1, 0,
@@ -412,7 +436,10 @@ def evaluate(payload: dict) -> dict:
                 return dup
             return _clamp(bname, 1, clamped_end, 0)
         need_limit = effective_start - 1 + MAX_LINES
-        lines = _count_lines(path, need_limit)
+        byte_end = effective_start + CLAMP_LINES - 1 if CLAMP_MODE else need_limit
+        lines, scanned_bytes = _scan_lines_and_bytes(
+            path, effective_start, need_limit, byte_end, MAX_BYTES
+        )
     except OSError:
         return {"decision": "allow"}
 
@@ -425,29 +452,27 @@ def evaluate(payload: dict) -> dict:
                 f">{MAX_LINES} lines from line {effective_start}). {_build_locate_hint(path, bname)}",
             )
         clamped_end = effective_start + CLAMP_LINES - 1
-        if size > MAX_BYTES:
-            try:
-                slice_bytes = _range_bytes_up_to(path, effective_start, clamped_end, MAX_BYTES)
-            except OSError:
-                slice_bytes = 0
-            if slice_bytes > MAX_BYTES:
-                return _deny(
-                    bname, effective_start, clamped_end,
-                    f"context-guard: lines {effective_start}-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
-                    f"({slice_bytes}+ bytes, file {size} bytes). "
-                    "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                )
+        if not has_byte_offset and size > MAX_BYTES and scanned_bytes > MAX_BYTES:
+            return _deny(
+                bname, effective_start, clamped_end,
+                f"context-guard: lines {effective_start}-{clamped_end} of {bname} exceed {MAX_BYTES}-byte cap "
+                f"({scanned_bytes}+ bytes, file {size} bytes). "
+                "Next: read a narrower slice or inspect with rg / ByteOffset.",
+            )
         dup = _check_and_record_dedup(session, path, effective_start, clamped_end, mtime, size)
         if dup is not None:
             return dup
         return _clamp(bname, effective_start, clamped_end, lines)
 
     effective_end = max(effective_start, lines)
-    if effective_start > 1 and size > MAX_BYTES:
-        try:
-            slice_bytes = _range_bytes_up_to(path, effective_start, effective_end, MAX_BYTES)
-        except OSError:
-            slice_bytes = 0
+    if not has_byte_offset and effective_start > 1 and size > MAX_BYTES:
+        if effective_end <= byte_end:
+            slice_bytes = scanned_bytes
+        else:
+            try:
+                slice_bytes = _range_bytes_up_to(path, effective_start, effective_end, MAX_BYTES)
+            except OSError:
+                slice_bytes = 0
         if slice_bytes > MAX_BYTES:
             return _deny(
                 bname, effective_start, effective_end,

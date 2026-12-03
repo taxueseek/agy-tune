@@ -159,17 +159,28 @@ def _host_context() -> dict:
     }
 
 
-def _run_guard_once(cmd: list[str], payload: str, env: dict[str, str]) -> tuple[float, dict]:
+def _run_guard_once(cmd: list[str], payload: str, env: dict[str, str]) -> tuple[float, dict | None, str | None]:
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        cmd,
-        input=payload.encode("utf-8"),
-        capture_output=True,
-        check=True,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload.encode("utf-8"),
+            capture_output=True,
+            env=env,
+        )
+    except OSError as exc:
+        return (time.perf_counter() - t0) * 1000.0, None, f"exec error: {exc}"
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return elapsed_ms, json.loads(proc.stdout.decode("utf-8"))
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[:120]
+        return elapsed_ms, None, f"exit={proc.returncode}: {err}"
+    try:
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return elapsed_ms, None, f"invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return elapsed_ms, None, f"non-object JSON: {type(parsed).__name__}"
+    return elapsed_ms, parsed, None
 
 
 def _build_guard_fixtures(tmp_dir: Path) -> list[dict]:
@@ -236,27 +247,40 @@ def _run_guard_arm(
         round_total = 0.0
         for fx in fixtures:
             env = os.environ.copy()
-            env.pop("AGY_CONTEXT_GUARD_MAX_LINES", None)
-            env.pop("AGY_CONTEXT_GUARD_MAX_BYTES", None)
-            env.pop("AGY_CONTEXT_GUARD_MODE", None)
+            for var in (
+                "PLUGIN_DATA",
+                "AGY_CONTEXT_GUARD_MAX_LINES",
+                "AGY_CONTEXT_GUARD_MAX_BYTES",
+                "AGY_CONTEXT_GUARD_MODE",
+                "AGY_CONTEXT_GUARD_IMAGE_KB",
+                "AGY_CONTEXT_GUARD_OUTLINE",
+            ):
+                env.pop(var, None)
             env["AGY_CONTEXT_GUARD_DATA_DIR"] = str(tmp_dir / f"state-{i}")
             env["AGY_CONTEXT_GUARD_CACHE_FILE"] = str(tmp_dir / f"cache-{i}-{fx['name']}.tsv")
             env["AGY_CONTEXT_GUARD_DEDUP_SEC"] = fx["dedup_sec"]
             env.update(extra_env)
 
             if fx["name"] == "dedup_hit":
-                t1, r1 = _run_guard_once(cmd, fx["payload"], env)
-                t2, r2 = _run_guard_once(cmd, fx["payload"], env)
+                t1, r1, e1 = _run_guard_once(cmd, fx["payload"], env)
+                t2, r2, e2 = _run_guard_once(cmd, fx["payload"], env)
                 round_total += t1 + t2
                 per_call_ms.extend([t1, t2])
-                if r1.get("decision") != "allow":
+                if e1 or r1 is None:
+                    gate_failures.append(f"dedup_hit#1 failed: {e1}")
+                elif r1.get("decision") != "allow":
                     gate_failures.append(f"dedup_hit#1 expected allow got {r1}")
-                if r2.get("decision") != fx["expect_second_decision"] or fx["expect_reason_substr"] not in str(r2.get("reason", "")):
+                if e2 or r2 is None:
+                    gate_failures.append(f"dedup_hit#2 failed: {e2}")
+                elif r2.get("decision") != fx["expect_second_decision"] or fx["expect_reason_substr"] not in str(r2.get("reason", "")):
                     gate_failures.append(f"dedup_hit#2 gate failed: {r2}")
             else:
-                dt, res = _run_guard_once(cmd, fx["payload"], env)
+                dt, res, err = _run_guard_once(cmd, fx["payload"], env)
                 round_total += dt
                 per_call_ms.append(dt)
+                if err or res is None:
+                    gate_failures.append(f"{fx['name']} failed: {err}")
+                    continue
                 if res.get("decision") != fx["expect_decision"]:
                     gate_failures.append(f"{fx['name']} expected {fx['expect_decision']} got {res}")
                 if "expect_overwrite" in fx and res.get("overwrite") != fx["expect_overwrite"]:
@@ -375,7 +399,14 @@ def _run_agy_arm(
         env.update(extra_env)
         cmd = [agy_bin, "-p", prompt, "--output-format", "json", *extra_args]
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
+        except subprocess.TimeoutExpired:
+            gate_failures.append(f"sample#{i + 1} timed out after {timeout_s}s")
+            continue
+        except OSError as exc:
+            gate_failures.append(f"sample#{i + 1} exec error: {exc}")
+            continue
         wall_ms = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
             gate_failures.append(f"sample#{i + 1} exit={proc.returncode}: {proc.stderr.strip()[:120]}")
@@ -436,7 +467,11 @@ def cmd_bench_agy(args: argparse.Namespace) -> int:
 
     ctl_args = shlex.split(args.control_args) if args.control_args else []
     cand_args = shlex.split(args.candidate_args) if args.candidate_args else []
-    expect_re = re.compile(args.expect_regex) if args.expect_regex else None
+    try:
+        expect_re = re.compile(args.expect_regex) if args.expect_regex else None
+    except re.error as exc:
+        sys.stderr.write(f"agy-tune bench agy: invalid --expect-regex: {exc}\n")
+        return 2
 
     ctl1 = _run_agy_arm(agy_bin, args.prompt, ctl_args, ctl_env, args.samples, args.timeout, expect_re)
     cand = _run_agy_arm(agy_bin, args.prompt, cand_args, cand_env, args.samples, args.timeout, expect_re)
