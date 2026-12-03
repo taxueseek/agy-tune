@@ -418,6 +418,7 @@ class ContractAndParityGateTests(unittest.TestCase):
             "scripts/control.py",
             "scripts/doctor.py",
             "scripts/audit_context_bloat.py",
+            "scripts/bench.py",
             "scripts/smoke.sh",
         ):
             self.assertIn(required, pkg_files)
@@ -427,7 +428,7 @@ class ContractAndParityGateTests(unittest.TestCase):
         help_text = re.search(r"function printHelp\(\)\s*\{(.*?)\n\}", cli_src, re.S).group(1)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-        for subcmd in ("install", "uninstall", "status", "pause", "resume", "doctor", "audit", "--version", "--help"):
+        for subcmd in ("install", "uninstall", "status", "pause", "resume", "doctor", "audit", "bench", "ledger", "--version", "--help"):
             self.assertIn(subcmd, help_text, msg=f"printHelp() missing subcmd {subcmd}")
 
         py_src = PY_GUARD.read_text(encoding="utf-8")
@@ -667,6 +668,174 @@ class ControlPlaneAndParityTests(unittest.TestCase):
                     if has_ast_grep:
                         self.assertIn("\nOutline:\n", res_opt_code["reason"])
                         self.assertIn("omega_target", res_opt_code["reason"])
+
+
+class FloorsLedgerAndBenchTests(unittest.TestCase):
+    def test_doctor_floors_and_practical_floor_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome = root / ".gemini"
+            ahome = root / ".agents"
+            ws = root / "ws"
+            (ghome / "config").mkdir(parents=True)
+            (ahome / "skills").mkdir(parents=True)
+            ws.mkdir()
+
+            env = os.environ.copy()
+            env["AGY_HOME"] = str(ghome)
+            env["AGY_AGENTS_HOME"] = str(ahome)
+            env["HOME"] = str(root)
+
+            # Clean environment: within practical floors
+            proc_clean = subprocess.run(
+                [sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            clean_rep = json.loads(proc_clean.stdout)
+            self.assertIn("floors", clean_rep)
+            self.assertEqual(clean_rep["floors"]["total_prefix_tokens"]["reclaimable"], 0)
+            self.assertEqual(clean_rep["floors"]["mcp_zombies"]["current"], 0)
+            self.assertTrue(clean_rep["floors"]["at_practical_floor"])
+
+            # Bloated environment: fake-disabled MCP + oversized rules -> at_practical_floor becomes False
+            (ghome / "config" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"zombie": {"command": "python3", "disabled": True}}}),
+                encoding="utf-8",
+            )
+            (ws / "AGENTS.md").write_text("rule detail line\n" * 1000, encoding="utf-8")
+            proc_bloat = subprocess.run(
+                [sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            bloat_rep = json.loads(proc_bloat.stdout)
+            self.assertGreater(bloat_rep["floors"]["total_prefix_tokens"]["reclaimable"], 0)
+            self.assertEqual(bloat_rep["floors"]["mcp_zombies"]["current"], 1)
+            self.assertFalse(bloat_rep["floors"]["at_practical_floor"])
+
+    def test_ledger_add_show_plateau_and_validation(self) -> None:
+        run_py = ROOT / "skills" / "agy-tune" / "scripts" / "run.py"
+        with tempfile.TemporaryDirectory() as td:
+            ledger_file = Path(td) / "tuning-ledger.jsonl"
+            env = os.environ.copy()
+            env["AGY_TUNE_LEDGER_FILE"] = str(ledger_file)
+
+            # Invalid metric format must fail fast with exit code 2
+            bad = subprocess.run(
+                [sys.executable, str(run_py), "ledger", "add", "--lever", "x", "--verdict", "keep", "--reason", "r", "--metric", "bad_no_eq"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(bad.returncode, 2)
+
+            # Baseline + 3 consecutive rejects -> plateau triggered
+            entries = [
+                ("init", "baseline", "initial snapshot", []),
+                ("lever-1", "reject", "noise", ["--delta-tokens", "10"]),
+                ("lever-2", "reject", "gate failed", ["--delta-ms", "1.5"]),
+                ("lever-3", "reject", "no gain", ["--metric", "gain_pct=0.4"]),
+            ]
+            for lever, verdict, reason, extra in entries:
+                subprocess.run(
+                    [sys.executable, str(run_py), "ledger", "add", "--lever", lever, "--verdict", verdict, "--reason", reason, *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+
+            show1 = subprocess.run(
+                [sys.executable, str(run_py), "ledger", "show", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            data1 = json.loads(show1.stdout)
+            self.assertTrue(data1["summary"]["plateau"])
+            self.assertEqual(data1["summary"]["consecutive_rejects"], 3)
+            self.assertEqual(data1["summary"]["rejected"], 3)
+
+            # Adding a keep resets consecutive_rejects and clears plateau
+            subprocess.run(
+                [sys.executable, str(run_py), "ledger", "add", "--lever", "lever-4", "--verdict", "keep", "--delta-tokens", "-500", "--reason", "clean win"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            show2 = subprocess.run(
+                [sys.executable, str(run_py), "ledger", "show", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            data2 = json.loads(show2.stdout)
+            self.assertFalse(data2["summary"]["plateau"])
+            self.assertEqual(data2["summary"]["consecutive_rejects"], 0)
+            self.assertEqual(data2["summary"]["kept"], 1)
+
+    def test_bench_evaluate_interleaved_rules_and_gates(self) -> None:
+        sys.path.insert(0, str(SCRIPTS))
+        import bench
+
+        # 1. Beats both neighboring controls by >3% with passing gates -> keep
+        win = bench.evaluate_interleaved(100.0, 80.0, 96.0, min_gain_pct=3.0, gates_ok=True)
+        self.assertEqual(win["verdict"], "keep")
+        self.assertTrue(win["beats_both_controls"])
+
+        # 2. Only beats one neighbor (environmental drift) -> reject
+        drift = bench.evaluate_interleaved(100.0, 92.0, 90.0, min_gain_pct=3.0, gates_ok=True)
+        self.assertEqual(drift["verdict"], "reject")
+        self.assertFalse(drift["beats_both_controls"])
+
+        # 3. Within noise threshold (<3% gain) -> reject
+        noise = bench.evaluate_interleaved(100.0, 98.5, 100.0, min_gain_pct=3.0, gates_ok=True)
+        self.assertEqual(noise["verdict"], "reject")
+
+        # 4. Faster but broke correctness gate -> reject
+        broken = bench.evaluate_interleaved(100.0, 40.0, 100.0, min_gain_pct=3.0, gates_ok=False, gate_failures=["large_clamp mismatch"])
+        self.assertEqual(broken["verdict"], "reject")
+        self.assertIn("Correctness gate failed", broken["reason"])
+
+        # 5. Primary faster but secondary regressed >3% -> reject
+        regress = bench.evaluate_interleaved(
+            100.0, 80.0, 100.0, min_gain_pct=3.0, gates_ok=True, max_regress_pct=3.0,
+            secondary_regressions={"turns_median": 25.0},
+        )
+        self.assertEqual(regress["verdict"], "reject")
+        self.assertIn("turns_median", regress["secondary_regressions"])
+
+        # 6. Gain does not exceed high control drift -> reject
+        noisy_ctl = bench.evaluate_interleaved(120.0, 96.0, 100.0, min_gain_pct=3.0, gates_ok=True)
+        self.assertEqual(noisy_ctl["verdict"], "reject")
+        self.assertIn("control drift", noisy_ctl["reason"])
+
+    def test_bench_guard_e2e_and_broken_gate_rejection(self) -> None:
+        run_py = ROOT / "skills" / "agy-tune" / "scripts" / "run.py"
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            ledger_file = tdir / "ledger.jsonl"
+            env = os.environ.copy()
+            env["AGY_TUNE_LEDGER_FILE"] = str(ledger_file)
+
+            # Real interleaved Python vs Native C guard benchmark
+            if NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK):
+                proc = subprocess.run(
+                    [sys.executable, str(run_py), "bench", "guard", "--samples", "2", "--json"],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep["mode"], "guard")
+                self.assertTrue(rep["evaluation"]["gates_ok"])
+                self.assertEqual(rep["evaluation"]["verdict"], "keep")
+                self.assertTrue(ledger_file.is_file())
+                entries = [json.loads(line) for line in ledger_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["source"], "bench:guard")
+
+            # Broken candidate that always returns {"decision":"allow"} must be rejected by gate even if faster
+            fake_fast = tdir / "fake_fast.py"
+            fake_fast.write_text('import sys; sys.stdin.read(); print(\'{"decision":"allow"}\')\n', encoding="utf-8")
+            proc_bad = subprocess.run(
+                [
+                    sys.executable, str(run_py), "bench", "guard",
+                    "--samples", "1",
+                    "--candidate-cmd", f"{sys.executable} {fake_fast}",
+                    "--no-ledger", "--json",
+                ],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            rep_bad = json.loads(proc_bad.stdout)
+            self.assertFalse(rep_bad["evaluation"]["gates_ok"])
+            self.assertEqual(rep_bad["evaluation"]["verdict"], "reject")
 
 
 if __name__ == "__main__":

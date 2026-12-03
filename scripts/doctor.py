@@ -22,6 +22,10 @@ from pathlib import Path
 
 SEVERITY_RANK = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
 HEAVY_SKILL_TOKENS = 120
+FLOOR_RULES_TOKENS = 400
+FLOOR_SKILLS_TOKENS = 1500
+FLOOR_HOOK_LATENCY_MS = 5
+FLOOR_MCP_ZOMBIES = 0
 
 
 def est_tokens(text: str) -> int:
@@ -355,6 +359,52 @@ def check_state_hygiene(ghome: Path) -> tuple[dict, list[dict]]:
     return {"zero_byte_crashes": zero_crashes, "log_files": log_count}, findings
 
 
+def compute_floors(
+    prefix_summary: dict,
+    mcp_findings: list[dict],
+    hook_findings: list[dict],
+) -> dict:
+    """Compute practical lower bounds (floors) and reclaimable headroom before tuning."""
+    rules_cur = int(prefix_summary.get("rules_tokens_est") or 0)
+    skills_cur = int(prefix_summary.get("skills_tokens_est") or 0)
+    total_cur = rules_cur + skills_cur
+    total_floor = FLOOR_RULES_TOKENS + FLOOR_SKILLS_TOKENS
+
+    def _entry(current: int, floor: int) -> dict:
+        reclaimable = max(0, current - floor)
+        headroom_pct = round((reclaimable / current) * 100.0, 1) if current > 0 else 0.0
+        return {
+            "current": current,
+            "floor": floor,
+            "reclaimable": reclaimable,
+            "headroom_pct": headroom_pct,
+        }
+
+    hook_extra_ms = sum(int(f.get("impact_ms_est") or 0) for f in hook_findings)
+    hook_cur_ms = FLOOR_HOOK_LATENCY_MS + hook_extra_ms
+    mcp_zombies = len(mcp_findings)
+
+    rules_b = _entry(rules_cur, FLOOR_RULES_TOKENS)
+    skills_b = _entry(skills_cur, FLOOR_SKILLS_TOKENS)
+    total_b = _entry(total_cur, total_floor)
+    hook_b = _entry(hook_cur_ms, FLOOR_HOOK_LATENCY_MS)
+    mcp_b = _entry(mcp_zombies, FLOOR_MCP_ZOMBIES)
+
+    at_floor = (
+        total_b["reclaimable"] == 0
+        and hook_b["reclaimable"] == 0
+        and mcp_b["reclaimable"] == 0
+    )
+    return {
+        "rules_tokens": rules_b,
+        "skills_tokens": skills_b,
+        "total_prefix_tokens": total_b,
+        "hook_latency_ms": hook_b,
+        "mcp_zombies": mcp_b,
+        "at_practical_floor": at_floor,
+    }
+
+
 def sort_findings(findings: list[dict]) -> list[dict]:
     return sorted(
         findings,
@@ -378,13 +428,16 @@ def main() -> int:
     plugin_root = Path(__file__).resolve().parent.parent
 
     findings: list[dict] = []
-    findings.extend(check_mcp_configs(ghome))
+    mcp_findings = check_mcp_configs(ghome)
+    findings.extend(mcp_findings)
     prefix_summary, prefix_findings = check_prefix_budget(ghome, workspace)
     findings.extend(prefix_findings)
-    findings.extend(check_hooks(ghome, plugin_root))
+    hook_findings = check_hooks(ghome, plugin_root)
+    findings.extend(hook_findings)
     state_summary, state_findings = check_state_hygiene(ghome)
     findings.extend(state_findings)
     findings = sort_findings(findings)
+    floors = compute_floors(prefix_summary, mcp_findings, hook_findings)
 
     if args.as_agent:
         compact = {
@@ -395,6 +448,13 @@ def main() -> int:
                 "duplicate_skills": len(prefix_summary["duplicate_skills"]),
                 "heavy_desc_count": prefix_summary["heavy_desc_count"],
                 "zero_byte_crashes": state_summary["zero_byte_crashes"],
+            },
+            "floors": {
+                "total_prefix_reclaimable_tok": floors["total_prefix_tokens"]["reclaimable"],
+                "total_prefix_headroom_pct": floors["total_prefix_tokens"]["headroom_pct"],
+                "hook_reclaimable_ms": floors["hook_latency_ms"]["reclaimable"],
+                "mcp_zombies": floors["mcp_zombies"]["current"],
+                "at_practical_floor": floors["at_practical_floor"],
             },
             "top_proposals": [
                 {
@@ -417,6 +477,7 @@ def main() -> int:
         "gemini_home": str(ghome),
         "workspace": str(workspace) if workspace else None,
         "prefix": prefix_summary,
+        "floors": floors,
         "state": state_summary,
         "findings": findings,
     }
@@ -437,6 +498,16 @@ def main() -> int:
         roots_str = ", ".join(f"{k}={v}" for k, v in prefix_summary["skill_roots"].items())
         print(f"Skill roots    : {roots_str}")
     print(f"State hygiene  : {state_summary['log_files']} cli logs, {state_summary['zero_byte_crashes']} empty crash logs")
+    tp = floors["total_prefix_tokens"]
+    hl = floors["hook_latency_ms"]
+    mz = floors["mcp_zombies"]
+    print(
+        f"Floors/headroom: prefix ~{tp['current']}/{tp['floor']} tok "
+        f"(reclaimable ~{tp['reclaimable']} tok, {tp['headroom_pct']}%), "
+        f"hook ~{hl['current']}/{hl['floor']} ms, zombie MCP {mz['current']}/{mz['floor']}"
+    )
+    if floors["at_practical_floor"] and not any(f.get("severity") in ("HIGH", "MEDIUM") for f in findings):
+        print("Tuning status  : [AT PRACTICAL FLOOR] Further micro-tuning yields diminishing returns.")
     print(f"\nProposals ({len(findings)}, ranked by severity & impact):")
     if not findings:
         print("  [OK] No actionable issues detected.")

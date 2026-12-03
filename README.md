@@ -89,11 +89,19 @@ npx -y agy-tune status
 npx -y agy-tune pause
 npx -y agy-tune resume
 
-# 3. Audit environment hygiene (zombie MCPs, static prefix tokens, duplicate skills, hooks)
+# 3. Audit environment hygiene & practical floor headroom (zombie MCPs, prefix tokens, skills, hooks)
 npx -y agy-tune doctor --workspace "$PWD"
 
 # 4. Audit historical session context bloat, cache hit ratio, and period trends
 npx -y agy-tune audit --since 2026-11-01
+
+# 5. Run interleaved A/B benchmark with correctness gates (local guard or end-to-end `agy -p`)
+npx -y agy-tune bench guard --samples 7
+npx -y agy-tune bench agy --samples 3 --control-args "--effort low" --candidate-args "--effort medium"
+
+# 6. Record or inspect tuning experiments, negative results, and plateau detection
+npx -y agy-tune ledger show
+npx -y agy-tune ledger add --lever "trim-heavy-desc" --verdict keep --delta-tokens -420 --reason "Trimmed 4 verbose SKILL.md descriptions"
 ```
 
 Inside Antigravity, you can also click the suggested prompts in the plugin panel or ask directly: *"Check agy-tune status"*, *"Pause agy-tune guard temporarily"*, or *"Audit and optimize my Antigravity setup with agy-tune"*.
@@ -110,7 +118,8 @@ Inside Antigravity, you can also click the suggested prompts in the plugin panel
 | `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | Long-context image read circuit-breaker threshold in KB of `transcript.jsonl` (blocks direct main-session image `read_file` to protect prompt cache; `0` to disable) |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | Oversized read handling: `clamp` (default, auto-clamps to 200 lines via Antigravity native `overwrite` and allows immediately, saving 1 retry turn) or `deny` (hard block) |
 | `AGY_CONTEXT_GUARD_OUTLINE` | `0` | Optional slow-path enhancement (`1` to enable): when oversized source-code reads are denied and local `ast-grep` (>= 0.51) is installed, inlines a `<=1600 B` symbol outline (200 ms timeout, zero-dependency fail-open) directly into the deny reason |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused` sentinel, dedup cache, and `events.jsonl` (defaults to `PLUGIN_DATA`, then `$TMPDIR/agy-tune-data-<uid>`) |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused` sentinel, dedup cache, `events.jsonl`, and `tuning-ledger.jsonl` (defaults to `PLUGIN_DATA`, then `$TMPDIR/agy-tune-data-<uid>`) |
+| `AGY_TUNE_LEDGER_FILE` | `<DATA_DIR>/tuning-ledger.jsonl` | Optional explicit path for the tuning experiment ledger JSONL file |
 | `AGY_HOME` | `~/.gemini` | Override diagnostics root directory for `doctor.py` and `audit_context_bloat.py` |
 
 ---

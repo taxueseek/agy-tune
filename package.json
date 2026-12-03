@@ -50,6 +50,7 @@
     "scripts/control.py",
     "scripts/doctor.py",
     "scripts/audit_context_bloat.py",
+    "scripts/bench.py",
     "scripts/session_start.py",
     "scripts/smoke.sh",
     "assets/",

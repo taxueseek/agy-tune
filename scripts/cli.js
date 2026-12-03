@@ -118,8 +118,10 @@ Usage:
   npx -y agy-tune status [args]     Show guard runtime mode, pause state, and recent events
   npx -y agy-tune pause             Temporarily pause context-guard without restarting
   npx -y agy-tune resume            Resume context-guard
-  npx -y agy-tune doctor [args]     Run environment diagnostics (supports --json / --agent)
-  npx -y agy-tune audit [args]      Audit historical session bloat (supports --json / --agent)
+  npx -y agy-tune doctor [args]     Run environment diagnostics & floor budgets (--json / --agent)
+  npx -y agy-tune audit [args]      Audit historical session bloat (--json / --agent)
+  npx -y agy-tune bench [args]      Run interleaved A/B benchmarks with correctness gates
+  npx -y agy-tune ledger [args]     Record or view tuning experiments & plateau detection
   npx -y agy-tune --version         Print version
   npx -y agy-tune --help            Show this help
 `);
@@ -138,6 +140,7 @@ switch (subcmd) {
   case "status":
   case "pause":
   case "resume":
+  case "ledger":
     cmdPythonScript("control.py", [subcmd, ...rest]);
     break;
   case "doctor":
@@ -145,6 +148,9 @@ switch (subcmd) {
     break;
   case "audit":
     cmdPythonScript("audit_context_bloat.py", rest);
+    break;
+  case "bench":
+    cmdPythonScript("bench.py", rest);
     break;
   case "-v":
   case "--version":

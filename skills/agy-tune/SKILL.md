@@ -3,57 +3,52 @@ name: agy-tune
 description: >-
   Diagnose and optimize Antigravity (CLI & Desktop) performance, token usage,
   hooks, MCP configs, and skill bloat, or inspect/pause/resume the read_file
-  context-guard hook. Use when asked to tune, audit, speed up, check guard
-  status, pause/resume context-guard, or reduce token consumption in Antigravity.
+  context-guard hook. Use when asked to tune, audit, speed up, benchmark, check
+  guard status, pause/resume context-guard, or reduce token consumption in Antigravity.
 ---
 
 # AGY Tune — Environment Diagnostics & Guard Control
 
-Use the bundled self-locating entrypoint `scripts/run.py` inside this skill directory (resolve relative to this `SKILL.md`, never hardcode `~/.gemini/config/plugins/...`). Below, `<RUN>` is that absolute path.
+Use the bundled self-locating `scripts/run.py` beside this `SKILL.md` (`<RUN>` below; never hardcode `~/.gemini/config/plugins/...`).
 
-> **Standalone Skill Mode (`skills.sh`)**: If only this skill is installed (without the full plugin under `~/.gemini/config/plugins/agy-tune`), suggest running `npx -y agy-tune install` to activate the native C `read_file` guard hook and anti-bloat `rules/AGENTS.md`.
+> **Standalone Skill Mode (`skills.sh`)**: Without the full plugin under `~/.gemini/config/plugins/agy-tune`, suggest `npx -y agy-tune install` to activate the native C guard and `rules/AGENTS.md`.
 
-## Quick Guard Control
+## Quick Control & Evidence
 
-- Inspect guard binary mode, pause state, and recent clamp/deny events:
-  `python3 <RUN> status` (supports `--json` / `--agent`)
-- Temporarily pause / resume `context-guard` without restarting the session:
-  `python3 <RUN> pause` / `python3 <RUN> resume`
+- Guard status / pause / resume: `python3 <RUN> status` (`--json` / `--agent`), `pause`, `resume`
+- Experiment ledger (check before tuning): `python3 <RUN> ledger show` (`--json` / `--agent`)
+- Interleaved A/B benchmark with gates: `python3 <RUN> bench guard` or `bench agy`
 
 ## Diagnostic & Optimization Workflow
 
-### Step 1: Collect Baseline Metrics (Read-Only)
+### Step 1: Floors & Baseline First (Read-Only)
 
 ```bash
 python3 <RUN> doctor --workspace "$PWD"
 python3 <RUN> audit --since "$(date -v-7d +%Y-%m-%d 2>/dev/null || date -d '7 days ago' +%Y-%m-%d)" --top 10
+python3 <RUN> ledger show
 ```
 
-Optionally capture a minimal end-to-end token baseline:
-
-```bash
-agy -p "Reply OK only without calling tools." --effort low --output-format json
-```
+Check `doctor` **Floors/headroom** first: if `at_practical_floor` is true with no HIGH/MEDIUM findings (or `ledger show` flags `[PLATEAU]` after 3 consecutive rejects), stop micro-tuning.
 
 ### Step 2: Classify Findings (MECE)
 
-Group every finding with concrete numbers:
+1. **Static Prefix Bloat**: `AGENTS.md` rules, global + workspace `SKILL.md` frontmatter, duplicate symlinks, flattened router sub-skills, unused plugins.
+2. **Zombie MCP Servers**: `"disabled": true` entries in `mcp_config.json` still spawned by `agy`.
+3. **Hook Latency & Guard Health**: Native C vs Python fallback (`status` / `build-native.sh`), wildcard `matcher: "*"` hooks, clamp/deny counts.
+4. **Session Bloat & State Hygiene**: First-edit median/p90, trend delta, parallel `read_file > 3` rate, unbounded reads, 0-byte `crashes/*.log` (never auto-delete user sessions).
 
-1. **Static Prefix Bloat**: Total bytes/tokens of `AGENTS.md` rules, global + workspace `SKILL.md` frontmatter, duplicate skill symlinks, flattened sub-skills duplicating a router skill, and unused enabled plugins.
-2. **Zombie / Fake-Disabled MCP Servers**: Entries in `~/.gemini/config/mcp_config.json` with `"disabled": true` that `agy` still spawns as idle background processes.
-3. **Hook Latency & Guard Health**: Native C binary vs Python fallback (`status` / `./scripts/build-native.sh`), third-party `matcher: "*"` hooks, and recent clamp/deny counts.
-4. **Session Bloat & State Hygiene**: First-edit context median/p90, period trend delta, parallel `read_file > 3` rate, unbounded `> 200`-line reads, and 0-byte `crashes/*.log` placeholders (never auto-delete user sessions in `conversations/` or `brain/`).
+### Step 3: Propose 2–3 Reversible Plans Before Mutating
 
-### Step 3: Propose 2–3 Concrete Plans Before Mutating
-
-Present small, reversible options with quantified gains, risks, and rollback commands:
-- **Plan A (Surgical Fixes)**: Move fake-disabled MCP entries to `mcp_config.disabled.json`, disable unused plugins, compile native C guard.
-- **Plan B (Surgical + Prefix Hygiene)**: Plan A + remove duplicate skill symlinks and redundant flattened copies of router sub-skills (move to `.trash/` first).
+Present quantified gains, risks, and rollback commands:
+- **Plan A (Surgical)**: Move fake-disabled MCPs to `mcp_config.disabled.json`, disable unused plugins, build native C guard.
+- **Plan B (Surgical + Prefix)**: Plan A + move duplicate skill symlinks and redundant sub-skills to `.trash/`.
 
 Wait for user confirmation before mutating files outside the current task scope.
 
-### Step 4: Apply Safely & Verify Before/After
+### Step 4: Apply One Lever, Gate & Log to Ledger
 
-- Back up edited files under `~/.gemini/` to `*.bak-<YYYYMMDD>` before modifying.
-- Move removed symlinks/directories to `.trash/` instead of deleting permanently.
-- Re-run `doctor` and `status`, and report before/after numbers honestly.
+- Back up edited `~/.gemini/` files to `*.bak-<YYYYMMDD>`; move removed items to `.trash/`.
+- **One lever at a time**: verify with `doctor`, `audit` (check retry/reread regressions), or `bench guard` / `bench agy` (`control -> candidate -> control` with correctness gates).
+- **Log every result (including rejects)**:
+  `python3 <RUN> ledger add --lever "<name>" --verdict <keep|reject> --delta-tokens <n> --reason "<evidence>"`

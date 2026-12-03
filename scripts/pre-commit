@@ -17,6 +17,7 @@ python3 -m py_compile \
   scripts/control.py \
   scripts/doctor.py \
   scripts/audit_context_bloat.py \
+  scripts/bench.py \
   scripts/session_start.py \
   skills/agy-tune/scripts/run.py \
   tests/test_agy_tune.py

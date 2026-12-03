@@ -9,9 +9,11 @@ import sys
 DISPATCH = {
     "doctor": ("doctor.py", False),
     "audit": ("audit_context_bloat.py", False),
+    "bench": ("bench.py", False),
     "status": ("control.py", True),
     "pause": ("control.py", True),
     "resume": ("control.py", True),
+    "ledger": ("control.py", True),
 }
 
 
