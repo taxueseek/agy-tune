@@ -22,11 +22,44 @@ BIN_EXTS = {
     ".zip", ".tar", ".gz", ".7z", ".db", ".sqlite", ".pb", ".woff", ".woff2",
 }
 TRACKED_TOOLS = ("run_command", "read_file", "edit_file", "write_file")
+_UNTHROTTLED_CMD_RE = re.compile(r"\b(rg|find|git\s+diff|ls)\b")
+_THROTTLED_FLAG_RE = re.compile(r"(\|\s*(head|tail|wc)|-l\b|--count\b|--max-depth|-maxdepth)")
+_TRACKED_TYPE_MARKERS = ('"SYSTEM_MESSAGE"', '"PLANNER_RESPONSE"', '"GENERIC"')
+_GT200_CACHE: dict[str, bool] = {}
+
+
+def _is_gt200_lines(path: str) -> bool:
+    cached = _GT200_CACHE.get(path)
+    if cached is not None:
+        return cached
+    res = False
+    if os.path.isfile(path) and os.path.splitext(path)[1].lower() not in BIN_EXTS:
+        try:
+            with open(path, "rb") as pf:
+                newlines = 0
+                has_nonempty_tail = False
+                while True:
+                    chunk = pf.read(65536)
+                    if not chunk:
+                        break
+                    newlines += chunk.count(b"\n")
+                    has_nonempty_tail = not chunk.endswith(b"\n")
+                    if newlines > 200 or (newlines == 200 and has_nonempty_tail):
+                        res = True
+                        break
+                if not res and newlines == 200 and has_nonempty_tail:
+                    res = True
+        except OSError:
+            res = False
+    _GT200_CACHE[path] = res
+    return res
 
 
 def _unq(val: object) -> str:
     s = str(val or "")
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        if "\\" not in s:
+            return s[1:-1]
         try:
             return str(json.loads(s))
         except Exception:
@@ -43,20 +76,26 @@ def _to_int(val: object) -> int | None:
         return None
 
 
-def _iter_jsonl(fp: str):
+def _iter_jsonl(fp: str, *, filter_tracked: bool = False):
     try:
         fh = open(fp, "r", encoding="utf-8", errors="replace")
     except OSError:
         return
     with fh:
+        need_first_ts = True
         for raw_line in fh:
             if not raw_line.strip():
                 continue
+            if filter_tracked and not need_first_ts:
+                if not any(m in raw_line for m in _TRACKED_TYPE_MARKERS):
+                    continue
             try:
                 obj = json.loads(raw_line)
             except ValueError:
                 continue
             if isinstance(obj, dict):
+                if need_first_ts and obj.get("created_at"):
+                    need_first_ts = False
                 yield obj
 
 
@@ -92,7 +131,7 @@ def analyze_transcript(fp: str, since: str | None = None) -> dict | None:
     pending_tools: list[tuple[str, str]] = []
     last_denied_paths: set[str] = set()
 
-    for obj in _iter_jsonl(fp):
+    for obj in _iter_jsonl(fp, filter_tracked=True):
         if not first_ts and obj.get("created_at"):
             first_ts = str(obj.get("created_at"))
             if since and first_ts[:10] < since:
@@ -150,21 +189,12 @@ def analyze_transcript(fp: str, since: str | None = None) -> dict | None:
                     if s_line is not None and e_line is not None:
                         if e_line - s_line + 1 > 250:
                             oversized_span_gt250 += 1
-                    elif path and os.path.isfile(path):
-                        if os.path.splitext(path)[1].lower() not in BIN_EXTS:
-                            try:
-                                with open(path, "rb") as pf:
-                                    lc = sum(1 for _ in pf)
-                                if lc > 200:
-                                    unb_text_gt200 += 1
-                            except OSError:
-                                pass
+                    elif path and _is_gt200_lines(path):
+                        unb_text_gt200 += 1
                 elif name == "run_command":
                     total_cmds += 1
                     cmd = _unq(args.get("CommandLine"))
-                    if re.search(r"\b(rg|find|git\s+diff|ls)\b", cmd) and not re.search(
-                        r"(\|\s*(head|tail|wc)|-l\b|--count\b|--max-depth|-maxdepth)", cmd
-                    ):
+                    if _UNTHROTTLED_CMD_RE.search(cmd) and not _THROTTLED_FLAG_RE.search(cmd):
                         unthrottled_cmds += 1
 
             last_denied_paths.clear()
