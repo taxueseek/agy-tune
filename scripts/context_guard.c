@@ -1064,7 +1064,7 @@ static int cmd_stop_compact(const char *argv0) {
     char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
     if (access(sent, F_OK) == 0) { puts("{}"); return 0; }
 
-    long thresh = env_long("AGY_COMPACT_IMMEDIATE_TOKENS", 400000, 0);
+    long thresh = env_long("AGY_COMPACT_IMMEDIATE_TOKENS", 220000, 0);
     if (thresh <= 0) { puts("{}"); return 0; }
 
     char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);

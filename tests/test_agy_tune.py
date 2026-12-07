@@ -239,8 +239,8 @@ class AutoCompactTests(unittest.TestCase):
             root = Path(td)
             ghome = self._make_store(root / ".gemini", [
                 {"id": "elig-idle", "tokens": 180000, "mod": idle_20m},
-                {"id": "elig-imm", "tokens": 420000, "mod": idle_2m},
-                {"id": "skip-small", "tokens": 90000, "mod": idle_20m},
+                {"id": "elig-imm", "tokens": 230000, "mod": idle_2m},
+                {"id": "skip-small", "tokens": 155000, "mod": idle_20m},
                 {"id": "skip-active", "tokens": 250000, "mod": idle_20m, "status": "CASCADE_RUN_STATUS_RUNNING"},
                 {"id": "skip-ckpt", "tokens": 250000, "mod": idle_20m, "checkpoint": True},
                 {"id": "skip-arch", "tokens": 250000, "mod": idle_20m, "archived": True},

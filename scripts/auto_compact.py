@@ -8,7 +8,7 @@ Reads Antigravity's native local store (zero HTTP proxy, never touches OAuth tra
 
 Modes:
   - Stop hook (`--stop-hook`): opt-in via AGY_AUTO_COMPACT=1; when context >= immediate threshold
-    (default 400k), schedules a 3-second debounced `/compact` in background.
+    (default 220k), schedules a 3-second debounced `/compact` in background.
   - CLI (`agy-tune compact [--dry-run] [--verbose] [--conversation <id>]`): scans idle eligible
     sessions (>= min_tokens and >= min_idle_sec) or a specific session and triggers native `/compact`.
 """
@@ -32,8 +32,8 @@ DEFAULT_GEMINI_DIR = Path(os.environ.get("AGY_HOME") or os.environ.get("AGY_GEMI
 DEFAULT_APP_DATA_DIR = os.environ.get("AGY_APP_DATA_DIR", "antigravity-cli")
 AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(HOME / ".local/bin/agy")
 
-DEFAULT_MIN_TOKENS = int(os.environ.get("AGY_COMPACT_MIN_TOKENS", "150000"))
-DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "400000"))
+DEFAULT_MIN_TOKENS = int(os.environ.get("AGY_COMPACT_MIN_TOKENS", "160000"))
+DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "220000"))
 DEFAULT_MIN_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MIN_IDLE_SEC", "900"))
 DEFAULT_MAX_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MAX_IDLE_SEC", "3600"))
 COMPACT_TIMEOUT_SEC = int(os.environ.get("AGY_COMPACT_TIMEOUT_SEC", "240"))
