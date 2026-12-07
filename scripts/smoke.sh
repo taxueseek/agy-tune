@@ -87,4 +87,34 @@ case "$OUT_HOOK_START" in
   *) echo "smoke FAIL: hooks.json SessionStart command failed: $OUT_HOOK_START" >&2; exit 1 ;;
 esac
 
-echo "agy-tune smoke: OK (native + fallback + hooks.json PreToolUse/SessionStart + pause/resume/status under restricted PATH)"
+# 6. Verify hooks.json cmd-guard & stop-compact under restricted PATH
+HOOK_CMD_GUARD=$(python3 -c 'import json; d=json.load(open("'"$ROOT_DIR"'/hooks.json")); print(d["agy-tune-cmd-guard"]["PreToolUse"][0]["hooks"][0]["command"])')
+OUT_CMD_DENY=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/cmd-data" sh -c "$HOOK_CMD_GUARD" <<'EOF'
+{"toolCall":{"name":"run_command","args":{"CommandLine":"cat .env"}}}
+EOF
+)
+case "$OUT_CMD_DENY" in
+  *'"decision":"deny"'*) ;;
+  *) echo "smoke FAIL: hooks.json cmd-guard deny failed: $OUT_CMD_DENY" >&2; exit 1 ;;
+esac
+
+OUT_CMD_ASK=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/cmd-data" sh -c "$HOOK_CMD_GUARD" <<'EOF'
+{"toolCall":{"name":"run_command","args":{"CommandLine":"git push --force origin feat"}}}
+EOF
+)
+case "$OUT_CMD_ASK" in
+  *'"decision":"force_ask"'*) ;;
+  *) echo "smoke FAIL: hooks.json cmd-guard force_ask failed: $OUT_CMD_ASK" >&2; exit 1 ;;
+esac
+
+HOOK_STOP_COMPACT=$(python3 -c 'import json; d=json.load(open("'"$ROOT_DIR"'/hooks.json")); print(d["agy-tune-auto-compact"]["Stop"][0]["command"])')
+OUT_STOP=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/cmd-data" sh -c "$HOOK_STOP_COMPACT" <<'EOF'
+{"conversationId":"smoke-sess","lastUserInput":"hello"}
+EOF
+)
+case "$OUT_STOP" in
+  '{}') ;;
+  *) echo "smoke FAIL: hooks.json stop-compact default off failed: $OUT_STOP" >&2; exit 1 ;;
+esac
+
+echo "agy-tune smoke: OK (native + fallback + hooks.json PreToolUse/cmd-guard/SessionStart/Stop + pause/resume/status under restricted PATH)"

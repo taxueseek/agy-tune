@@ -14,6 +14,8 @@ fi
 
 python3 -m py_compile \
   scripts/context_guard.py \
+  scripts/cmd_guard.py \
+  scripts/auto_compact.py \
   scripts/control.py \
   scripts/doctor.py \
   scripts/audit_context_bloat.py \

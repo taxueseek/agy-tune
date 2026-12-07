@@ -1,4 +1,4 @@
-/* agy-tune unified native C99 engine: guard | session-start | audit | status | pause | resume */
+/* agy-tune unified native C99 engine: guard | cmd-guard | stop-compact | session-start | audit | status | pause | resume */
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 #include <ctype.h>
@@ -496,14 +496,16 @@ static int cmd_status(int tail, bool aj, bool aa) {
     char sd[4096], sent[4128], lp[4160]; get_state_dir(sd, sizeof(sd), false);
     join_path(sent, sizeof(sent), sd, "paused"); join_path(lp, sizeof(lp), sd, "events.jsonl");
     bool paused = (access(sent, F_OK) == 0);
-    int cc = 0, cd = 0, cu = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
+    int cc = 0, cd = 0, cu = 0, ccd = 0, cca = 0, ccp = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
     FILE *f = fopen(lp, "r");
     if (f) {
         char ln[2048];
         while (fgets(ln, sizeof(ln), f)) {
             char act[16] = "", fn[128] = ""; long s = 0, e = 0, ts = 0;
             jval_str(jobj_get(ln, "action"), act, sizeof(act));
-            if (!strcmp(act,"clamp")) cc++; else if (!strcmp(act,"deny")) cd++; else if (!strcmp(act,"dedup")) cu++; else continue;
+            if (!strcmp(act,"clamp")) cc++; else if (!strcmp(act,"deny")) cd++; else if (!strcmp(act,"dedup")) cu++;
+            else if (!strcmp(act,"cmd_deny")) ccd++; else if (!strcmp(act,"cmd_ask")) cca++; else if (!strcmp(act,"compact")) ccp++;
+            else continue;
             jval_str(jobj_get(ln, "file"), fn, sizeof(fn)); jval_long(jobj_get(ln, "start"), &s); jval_long(jobj_get(ln, "end"), &e); jval_long(jobj_get(ln, "ts"), &ts);
             EvRec *r = &ring[rcnt++ % rcap]; r->ts = ts; r->s = s; r->e = e; snprintf(r->act, 16, "%s", act); snprintf(r->file, 128, "%s", fn);
         }
@@ -514,7 +516,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
     long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0), ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
     if (aa) {
-        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu);
+        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"cmd_deny\":%d,\"cmd_ask\":%d,\"compact\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu, ccd, cca, ccp);
         int st = shown > 5 ? shown - 5 : 0;
         for (int i = st; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"action\":\"%s\",\"file\":\"", i>st?",":"", r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"range\":\"%ld-%ld\"}", r->s, r->e); }
         puts("]}"); return 0;
@@ -522,13 +524,15 @@ static int cmd_status(int tail, bool aj, bool aa) {
     if (aj) {
         printf("{\"state\":\"%s\",\"paused\":%s,\"runtime\":\"native-c\",\"state_dir\":\"", paused?"paused":"active", paused?"true":"false");
         fprint_jstr(stdout, sd, 4096);
-        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d},\"recent_events\":[",
-               mode, ml, mb, ds, ik, env_truthy("AGY_CONTEXT_GUARD_OUTLINE")?"true":"false", cc, cd, cu);
+        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s,\"cmd_guard\":%s,\"auto_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d},\"recent_events\":[",
+               mode, ml, mb, ds, ik, env_truthy("AGY_CONTEXT_GUARD_OUTLINE")?"true":"false",
+               env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", env_truthy("AGY_AUTO_COMPACT")?"true":"false",
+               cc, cd, cu, ccd, cca, ccp);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"ts\":%lld,\"action\":\"%s\",\"file\":\"", i?",":"", r->ts, r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"start\":%ld,\"end\":%ld}", r->s, r->e); }
         puts("]}"); return 0;
     }
-    printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d\n",
-           paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu);
+    printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d, cmd_deny=%d, cmd_ask=%d, compact=%d\n",
+           paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu, ccd, cca, ccp);
     if (shown) {
         printf("  Recent (%d):\n", shown);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; time_t tt=(time_t)r->ts; struct tm t; localtime_r(&tt,&t); printf("    [%02d:%02d:%02d] %s %s (%ld-%ld)\n", t.tm_hour, t.tm_min, t.tm_sec, r->act, r->file, r->s, r->e); }
@@ -779,8 +783,391 @@ static int cmd_audit(int argc, char **argv) {
     free(rows); free(coding); free(ctxs); free(ft); return 0;
 }
 
+/* ==== 5. DETERMINISTIC SHELL SAFETY GUARD (cmd-guard, ~2ms) ==== */
+static const char *const SECRET_CMDS[] = {"cat","head","tail","less","more","nl","bat","sed","awk","strings",NULL};
+static const char *const CAT_RM_PATHS[] = {"/","/*","~","~/","$HOME","${HOME}","/home","/etc","/usr","/var","/boot","/root","/System","/Applications","/Library",NULL};
+
+static bool is_wch(char c) { return isalnum((unsigned char)c) || c == '_'; }
+static const char *ci_find(const char *hay, const char *ndl) {
+    size_t nl = strlen(ndl);
+    if (!nl) return hay;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)ndl[i])) i++;
+        if (i == nl) return p;
+    }
+    return NULL;
+}
+static bool ci_has_phrase(const char *s, const char *w1, const char *w2) {
+    size_t l1 = strlen(w1), l2 = strlen(w2);
+    for (const char *p = s; *p; p++) {
+        if (p > s && is_wch(p[-1])) continue;
+        size_t i = 0;
+        while (i < l1 && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)w1[i])) i++;
+        if (i != l1 || is_wch(p[l1])) continue;
+        const char *q = p + l1;
+        if (!isspace((unsigned char)*q)) continue;
+        while (*q && isspace((unsigned char)*q)) q++;
+        size_t j = 0;
+        while (j < l2 && q[j] && tolower((unsigned char)q[j]) == tolower((unsigned char)w2[j])) j++;
+        if (j == l2 && !is_wch(q[l2])) return true;
+    }
+    return false;
+}
+static void emit_cmd_dec(const char *dec, const char *cmd, const char *rsn) {
+    char short_cmd[128]; snprintf(short_cmd, sizeof(short_cmd), "%.120s", cmd);
+    append_event(!strcmp(dec, "deny") ? "cmd_deny" : "cmd_ask", short_cmd, 0, 0, rsn);
+    fputs("{\"decision\":\"", stdout); fprint_jstr(stdout, dec, 32);
+    fputs("\",\"reason\":\"", stdout); fprint_jstr(stdout, rsn, 512); puts("\"}");
+}
+static int tokenize_seg(const char *seg, char toks[][512], int max_t) {
+    int n = 0; const char *p = seg;
+    while (*p && n < max_t) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        size_t k = 0; char q = 0;
+        while (*p && (q || !isspace((unsigned char)*p))) {
+            if (!q && (*p == '\'' || *p == '"')) { q = *p++; continue; }
+            if (q && *p == q) { q = 0; p++; continue; }
+            if (*p == '\\' && q != '\'' && p[1]) p++;
+            if (k + 1 < 512) toks[n][k++] = *p;
+            p++;
+        }
+        toks[n][k] = '\0'; n++;
+    }
+    return n;
+}
+static bool path_under_root(const char *path, const char *root) {
+    if (!root || !*root) return false;
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl-1] == '/') rl--;
+    if (strncmp(path, root, rl) != 0) return false;
+    return path[rl] == '\0' || path[rl] == '/';
+}
+static void expand_target(const char *raw, char *out, size_t cap) {
+    const char *hm = getenv("HOME"), *td = getenv("TMPDIR");
+    if (raw[0] == '~' && (raw[1] == '\0' || raw[1] == '/') && hm && *hm)
+        snprintf(out, cap, "%s%s", hm, raw + 1);
+    else if (!strncmp(raw, "$HOME", 5) && (raw[5] == '\0' || raw[5] == '/') && hm && *hm)
+        snprintf(out, cap, "%s%s", hm, raw + 5);
+    else if (!strncmp(raw, "${HOME}", 7) && (raw[7] == '\0' || raw[7] == '/') && hm && *hm)
+        snprintf(out, cap, "%s%s", hm, raw + 7);
+    else if (!strncmp(raw, "$TMPDIR", 7) && (raw[7] == '\0' || raw[7] == '/') && td && *td)
+        snprintf(out, cap, "%s%s", td, raw + 7);
+    else if (!strncmp(raw, "${TMPDIR}", 9) && (raw[9] == '\0' || raw[9] == '/') && td && *td)
+        snprintf(out, cap, "%s%s", td, raw + 9);
+    else snprintf(out, cap, "%s", raw);
+}
+static bool has_parent_trav(const char *p) {
+    const char *s = p;
+    while (*s) {
+        const char *sl = strchr(s, '/');
+        size_t len = sl ? (size_t)(sl - s) : strlen(s);
+        if (len == 2 && s[0] == '.' && s[1] == '.') return true;
+        if (!sl) break;
+        s = sl + 1;
+    }
+    return false;
+}
+static bool is_secret_path_seg(const char *seg) {
+    if (ci_find(seg, ".env.example") || ci_find(seg, ".env.sample") || ci_find(seg, ".env.template") || ci_find(seg, ".env.schema"))
+        return false;
+    if (ci_find(seg, ".modal.toml") || ci_find(seg, "antigravity-oauth-token") || ci_find(seg, "oauth_creds.json"))
+        return true;
+    const char *id = ci_find(seg, "id_rsa");
+    if (!id) id = ci_find(seg, "id_ed25519");
+    if (id) {
+        size_t l = (id[3] == 'r' || id[3] == 'R') ? 6 : 10;
+        char nx = id[l];
+        if ((id == seg || strchr(" \t/\"'=", id[-1])) && (!nx || strchr(" \t\"';|&", nx))) return true;
+    }
+    const char *p = seg;
+    while ((p = ci_find(p, ".env")) != NULL) {
+        if (p == seg || strchr(" \t/\"'=", p[-1])) {
+            const char *e = p + 4;
+            if (!*e || strchr(" \t\"';|&", *e)) return true;
+            static const char *const ENV_SUF[] = {".local",".prod",".production",".staging",".dev",".development",NULL};
+            for (int i = 0; ENV_SUF[i]; i++) {
+                size_t sl = strlen(ENV_SUF[i]);
+                if (!strncasecmp(e, ENV_SUF[i], sl) && (!e[sl] || strchr(" \t\"';|&", e[sl]))) return true;
+            }
+        }
+        p += 4;
+    }
+    return false;
+}
+static bool check_segment_guard(const char *seg, const char *cwd, const char **dec_out, char *rsn, size_t rcap) {
+    char toks[32][512]; int nt = tokenize_seg(seg, toks, 32);
+    if (nt <= 0) return false;
+    const char *b0 = base_name(toks[0]);
+
+    /* 1. rm -rf guardrail */
+    if (!strcmp(b0, "rm")) {
+        bool hr = false, hf = false, eo = false;
+        const char *targs[32]; int nta = 0;
+        for (int i = 1; i < nt; i++) {
+            if (!eo && !strcmp(toks[i], "--")) { eo = true; continue; }
+            if (!eo && toks[i][0] == '-' && toks[i][1]) {
+                if (toks[i][1] == '-') {
+                    if (!strcmp(toks[i], "--recursive")) hr = true;
+                    else if (!strcmp(toks[i], "--force")) hf = true;
+                } else {
+                    for (const char *c = toks[i] + 1; *c; c++) { if (*c == 'r' || *c == 'R') hr = true; if (*c == 'f') hf = true; }
+                }
+            } else if (nta < 32) targs[nta++] = toks[i];
+        }
+        if (hr && hf) {
+            const char *hm = getenv("HOME"), *td = getenv("TMPDIR");
+            char roots[10][4096]; int nr = 0;
+            snprintf(roots[nr++], 4096, "/tmp");
+            snprintf(roots[nr++], 4096, "/private/tmp");
+            if (td && *td && nr < 10) { snprintf(roots[nr++], 4096, "%s", td); char rp[4096]; if (realpath(td, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp); }
+            if (hm && *hm) {
+                if (nr < 10) snprintf(roots[nr++], 4096, "%s/tmp", hm);
+                if (nr < 10) snprintf(roots[nr++], 4096, "%s/scratch", hm);
+                if (nr < 10) snprintf(roots[nr++], 4096, "%s/.t3/scratch", hm);
+            }
+            if (cwd && *cwd && nr < 10) {
+                snprintf(roots[nr++], 4096, "%s", cwd);
+                char rp[4096]; if (realpath(cwd, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp);
+            }
+            for (int i = 0; i < nta; i++) {
+                const char *rt = targs[i];
+                char norm[512]; snprintf(norm, sizeof(norm), "%s", rt);
+                size_t nl = strlen(norm); while (nl > 1 && norm[nl-1] == '/') norm[--nl] = '\0';
+                if (in_list(rt, CAT_RM_PATHS) || in_list(norm, CAT_RM_PATHS) || (hm && *hm && !strcmp(norm, hm))) {
+                    *dec_out = "deny"; snprintf(rsn, rcap, "cmd-guard: blocked rm -rf on critical path (%s)", rt); return true;
+                }
+                if (rt[0] == '/' || rt[0] == '~' || rt[0] == '$') {
+                    char ex[4096], rp[4096]; expand_target(rt, ex, sizeof(ex));
+                    const char *chk = realpath(ex, rp) ? rp : ex;
+                    bool safe = false;
+                    for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { safe = true; break; }
+                    if (!safe) {
+                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: rm -rf outside workspace/tmp (%s) requires confirmation", rt); return true;
+                    }
+                } else if (has_parent_trav(rt)) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: rm -rf with parent traversal (%s) requires confirmation", rt); return true;
+                }
+            }
+        }
+    }
+
+    /* 2. Secret file printing guardrail */
+    if (in_list(b0, SECRET_CMDS) && is_secret_path_seg(seg)) {
+        *dec_out = "deny"; snprintf(rsn, rcap, "cmd-guard: blocked printing secret or .env file to stdout"); return true;
+    }
+
+    /* 3. Destructive git guardrails */
+    if (!strcmp(b0, "git")) {
+        int sub_i = -1;
+        for (int i = 1; i < nt; i++) {
+            if (!strcmp(toks[i], "-C") || !strcmp(toks[i], "-c") || !strcmp(toks[i], "--git-dir") || !strcmp(toks[i], "--work-tree")) { i++; continue; }
+            if (toks[i][0] == '-') continue;
+            sub_i = i; break;
+        }
+        if (sub_i > 0) {
+            const char *sub = toks[sub_i];
+            if (!strcmp(sub, "push")) {
+                for (int i = sub_i + 1; i < nt; i++) {
+                    if (!strcmp(toks[i], "--force") || !strcmp(toks[i], "--force-with-lease") || !strcmp(toks[i], "-f") || (toks[i][0] == '+' && toks[i][1])) {
+                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git push --force/-f requires confirmation"); return true;
+                    }
+                }
+                for (int i = sub_i + 1; i < nt; i++) {
+                    const char *t = toks[i], *col = strrchr(t, ':');
+                    const char *ref = col ? col + 1 : t;
+                    if (!strcmp(ref, "main") || !strcmp(ref, "master")) {
+                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: direct git push to main/master requires confirmation"); return true;
+                    }
+                }
+            } else if (!strcmp(sub, "reset")) {
+                for (int i = sub_i + 1; i < nt; i++) if (!strcmp(toks[i], "--hard")) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git reset --hard or git clean -f requires confirmation"); return true;
+                }
+            } else if (!strcmp(sub, "clean")) {
+                for (int i = sub_i + 1; i < nt; i++) if (toks[i][0] == '-' && toks[i][1] != '-' && strchr(toks[i] + 1, 'f')) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git reset --hard or git clean -f requires confirmation"); return true;
+                }
+            }
+        }
+    }
+
+    /* 4. Destructive docker guardrails */
+    if (!strcmp(b0, "docker") && nt >= 3) {
+        if ((!strcmp(toks[1], "system") && !strcmp(toks[2], "prune")) ||
+            (!strcmp(toks[1], "volume") && (!strcmp(toks[2], "prune") || !strcmp(toks[2], "rm")))) {
+            *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: docker prune/volume rm requires confirmation"); return true;
+        }
+    }
+    return false;
+}
+
+static int cmd_shell_guard(void) {
+    if (env_truthy("AGY_CMD_GUARD_DISABLE")) { puts("{\"decision\":\"allow\"}"); return 0; }
+    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
+    if (access(sent, F_OK) == 0) { puts("{\"decision\":\"allow\"}"); return 0; }
+
+    char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);
+    if (!rlen) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
+    const char *tc = jobj_get(raw, "toolCall");
+    char tname[64] = "";
+    if (!tc || !jval_str(jobj_get(tc, "name"), tname, sizeof(tname)) || strcmp(tname, "run_command") != 0) {
+        puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0;
+    }
+    const char *args = jobj_get(tc, "args");
+    char cmd[8192] = "", cwd[4096] = "";
+    const char *cv = args ? jobj_get(args, "CommandLine") : NULL;
+    if (!cv && args) cv = jobj_get(args, "command");
+    if (!jval_str(cv, cmd, sizeof(cmd)) || !cmd[0]) {
+        puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0;
+    }
+    jval_str(jobj_get(raw, "cwd"), cwd, sizeof(cwd));
+    if (raw != sbuf) free(raw);
+
+    const char *dec = NULL; char rsn[512] = "";
+    /* Split into segments by ; & | outside quotes */
+    const char *p = cmd;
+    while (*p) {
+        char seg[4096]; size_t k = 0; char q = 0;
+        while (*p) {
+            if (!q && (*p == ';' || *p == '&' || *p == '|' || *p == '\n')) {
+                while (*p == ';' || *p == '&' || *p == '|' || *p == '\n') p++;
+                break;
+            }
+            if (!q && (*p == '\'' || *p == '"')) q = *p;
+            else if (q && *p == q) q = 0;
+            else if (*p == '\\' && q != '\'' && p[1] && k + 2 < sizeof(seg)) { seg[k++] = *p++; seg[k++] = *p++; continue; }
+            if (k + 1 < sizeof(seg)) seg[k++] = *p;
+            p++;
+        }
+        seg[k] = '\0';
+        if (check_segment_guard(seg, cwd, &dec, rsn, sizeof(rsn))) {
+            emit_cmd_dec(dec, cmd, rsn); return 0;
+        }
+    }
+
+    /* 5. Destructive SQL (full command scan) */
+    if (ci_has_phrase(cmd, "drop", "database") || ci_has_phrase(cmd, "drop", "schema") ||
+        ci_has_phrase(cmd, "drop", "table") || ci_has_phrase(cmd, "truncate", "table")) {
+        emit_cmd_dec("force_ask", cmd, "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation");
+        return 0;
+    }
+
+    puts("{\"decision\":\"allow\"}");
+    return 0;
+}
+
+/* ==== 6. OPT-IN STOP-HOOK HIGH-CONTEXT AUTO-COMPACT (~2ms fast path) ==== */
+static int cmd_stop_compact(const char *argv0) {
+    if (!env_truthy("AGY_AUTO_COMPACT")) { puts("{}"); return 0; }
+    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
+    if (access(sent, F_OK) == 0) { puts("{}"); return 0; }
+
+    long thresh = env_long("AGY_COMPACT_IMMEDIATE_TOKENS", 400000, 0);
+    if (thresh <= 0) { puts("{}"); return 0; }
+
+    char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);
+    if (!rlen) { puts("{}"); if (raw != sbuf) free(raw); return 0; }
+    char cid[128] = "", last_in[256] = "";
+    jval_str(jobj_get(raw, "conversationId"), cid, sizeof(cid));
+    jval_str(jobj_get(raw, "lastUserInput"), last_in, sizeof(last_in));
+    if (raw != sbuf) free(raw);
+    if (!cid[0]) { puts("{}"); return 0; }
+
+    const char *li = skip_ws(last_in);
+    if (!strncasecmp(li, "/compact", 8) && (li[8] == '\0' || isspace((unsigned char)li[8]))) {
+        puts("{}"); return 0;
+    }
+
+    const char *gh = getenv("AGY_HOME");
+    if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
+    const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
+    if (!app || !*app) app = "antigravity-cli";
+    char gdir[4096], tp[4200];
+    if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
+    else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
+    snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
+
+    FILE *f = fopen(tp, "rb");
+    if (!f) { puts("{}"); return 0; }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    long off = fsz > 65536 ? fsz - 65536 : 0;
+    fseek(f, off, SEEK_SET);
+    size_t want = (size_t)(fsz - off);
+    char *buf = malloc(want + 1);
+    if (!buf) { fclose(f); puts("{}"); return 0; }
+    size_t got = fread(buf, 1, want, f);
+    buf[got] = '\0'; fclose(f);
+
+    /* Scan lines from tail */
+    long used_tok = 0; bool already_compacted = false, seen_meaningful = false;
+    char *end = buf + got;
+    while (end > buf) {
+        while (end > buf && (end[-1] == '\n' || end[-1] == '\r')) end--;
+        if (end == buf) break;
+        char *start = end;
+        while (start > buf && start[-1] != '\n') start--;
+        if (off > 0 && start == buf) break; /* skip partial first line */
+        char saved = *end; *end = '\0';
+        if (!seen_meaningful) {
+            if (strstr(start, "\"CHECKPOINT\"")) { already_compacted = true; seen_meaningful = true; }
+            else if (strstr(start, "\"USER_INPUT\"")) {
+                seen_meaningful = true;
+                char ut[64] = "";
+                const char *uv = jobj_get(start, "content"); if (!uv) uv = jobj_get(start, "text");
+                if (jval_str(uv, ut, sizeof(ut))) {
+                    const char *u = skip_ws(ut);
+                    if (!strncasecmp(u, "/compact", 8) && (u[8] == '\0' || isspace((unsigned char)u[8]))) already_compacted = true;
+                }
+            } else if (strstr(start, "\"PLANNER_RESPONSE\"")) {
+                seen_meaningful = true;
+            }
+        }
+        if (used_tok == 0 && strstr(start, "\"PLANNER_RESPONSE\"")) {
+            long it = 0, ct = 0;
+            jval_long(jobj_get(start, "input_tokens"), &it);
+            jval_long(jobj_get(start, "cache_read_tokens"), &ct);
+            if (it + ct > 0) used_tok = it + ct;
+        }
+        *end = saved;
+        end = start;
+        if (used_tok > 0 && seen_meaningful) break;
+    }
+    free(buf);
+
+    if (used_tok >= thresh && !already_compacted) {
+        char script[4096] = "./scripts/auto_compact.py";
+        char self_rp[4096];
+        if (argv0 && realpath(argv0, self_rp)) {
+            char *s1 = strrchr(self_rp, '/');
+            if (s1) { *s1 = '\0'; char *s2 = strrchr(self_rp, '/'); if (s2) *s2 = '\0'; snprintf(script, sizeof(script), "%s/scripts/auto_compact.py", self_rp); }
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            sleep(3);
+            char th_s[32]; snprintf(th_s, sizeof(th_s), "%ld", thresh);
+            static const char *const PYS[] = {"/opt/homebrew/bin/python3","/usr/local/bin/python3","/usr/bin/python3",NULL};
+            for (int i = 0; PYS[i]; i++) {
+                if (access(PYS[i], X_OK) == 0)
+                    execl(PYS[i], PYS[i], script, "--conversation", cid, "--min-tokens", th_s, "--gemini-dir", gdir, "--app-data-dir", app, (char *)NULL);
+            }
+            execlp("python3", "python3", script, "--conversation", cid, "--min-tokens", th_s, "--gemini-dir", gdir, "--app-data-dir", app, (char *)NULL);
+            _exit(127);
+        }
+    }
+    puts("{}");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !strcmp(argv[1],"guard")) return cmd_guard();
+    if (!strcmp(argv[1],"cmd-guard")) return cmd_shell_guard();
+    if (!strcmp(argv[1],"stop-compact")) return cmd_stop_compact(argv[0]);
     if (!strcmp(argv[1],"session-start")) return cmd_session_start();
     if (!strcmp(argv[1],"audit")) return cmd_audit(argc-2, argv+2);
     if (!strcmp(argv[1],"pause") || !strcmp(argv[1],"resume")) return cmd_pause_resume(!strcmp(argv[1],"pause"), argc>=3 && !strcmp(argv[2],"--json"));

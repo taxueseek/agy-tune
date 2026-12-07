@@ -25,7 +25,7 @@ function install() {
   console.log(`agy-tune v${pkg.version}: installing to ${dst}`);
   fs.mkdirSync(dst, { recursive: true });
   for (const it of COPY) { const s = path.join(PKG_ROOT, it); if (fs.existsSync(s)) copyRec(s, path.join(dst, it)); }
-  for (const f of ["scripts/run-guard.sh","scripts/build-native.sh","scripts/cli.js","scripts/smoke.sh","skills/agy-tune/scripts/run.py"]) {
+  for (const f of ["scripts/run-guard.sh","scripts/build-native.sh","scripts/cli.js","scripts/smoke.sh","scripts/cmd_guard.py","scripts/auto_compact.py","skills/agy-tune/scripts/run.py"]) {
     const p = path.join(dst, f); if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
   }
   if (run("sh", [path.join(dst, "scripts/build-native.sh")], { cwd: dst }).status !== 0)
@@ -50,5 +50,6 @@ else if (cmd === "audit") execNativeOrPy("audit", "audit_context_bloat.py", rest
 else if (cmd === "ledger") execNativeOrPy(null, "control.py", [cmd, ...rest]);
 else if (cmd === "doctor") execNativeOrPy(null, "doctor.py", rest);
 else if (cmd === "bench") execNativeOrPy(null, "bench.py", rest);
+else if (cmd === "compact") execNativeOrPy(null, "auto_compact.py", rest);
 else if (["-v", "--version", "version"].includes(cmd)) console.log(pkg.version);
-else { console.log(`agy-tune v${pkg.version}: install | uninstall | status | pause | resume | doctor | audit | bench | ledger`); process.exit(["-h","--help","help"].includes(cmd) ? 0 : 1); }
+else { console.log(`agy-tune v${pkg.version}: install | uninstall | status | pause | resume | doctor | audit | bench | compact | ledger`); process.exit(["-h","--help","help"].includes(cmd) ? 0 : 1); }

@@ -140,5 +140,132 @@ class FullPipelineTests(unittest.TestCase):
             lg = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "ledger", "show", "--json"], check=True, capture_output=True, text=True, env=env).stdout)
             self.assertEqual(lg["summary"]["kept"], 1)
 
+class CmdGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.targets = [("python", [sys.executable, str(SCRIPTS / "cmd_guard.py")])]
+        if NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK):
+            cls.targets.append(("c-binary", [str(NATIVE_BIN), "cmd-guard"]))
+
+    def assertCmdAll(self, cmdline: str, expected: str, cwd: str = "/tmp/demo-ws", env_extra: dict[str, str] | None = None) -> None:
+        payload = json.dumps({"cwd": cwd, "toolCall": {"name": "run_command", "args": {"CommandLine": cmdline}}})
+        for label, cmd in self.targets:
+            with self.subTest(impl=label, cmdline=cmdline), tempfile.TemporaryDirectory() as sdir:
+                env = {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, **(env_extra or {})}
+                res = call_hook(cmd, payload, env_extra=env)
+                self.assertEqual(res.get("decision"), expected, msg=f"{label} ({cmdline}): {res}")
+
+    def test_rm_guardrails(self) -> None:
+        self.assertCmdAll("rm -rf /", "deny")
+        self.assertCmdAll("rm -rf ~", "deny")
+        self.assertCmdAll("rm -rf /etc", "deny")
+        self.assertCmdAll("rm --recursive --force $HOME", "deny")
+        self.assertCmdAll("rm -rf /opt/outside-dir", "force_ask")
+        self.assertCmdAll("rm -rf ../escape", "force_ask")
+        self.assertCmdAll("rm -rf /tmp/demo-ws/build", "allow")
+        self.assertCmdAll("rm -rf ./dist", "allow")
+        self.assertCmdAll("rm file.txt", "allow")
+
+    def test_secret_and_destructive_ops(self) -> None:
+        self.assertCmdAll("cat .env", "deny")
+        self.assertCmdAll("head -n 5 .env.production", "deny")
+        self.assertCmdAll("cat ~/.ssh/id_ed25519", "deny")
+        self.assertCmdAll("cat .env.example", "allow")
+        self.assertCmdAll("cat ~/.ssh/id_ed25519.pub", "allow")
+        self.assertCmdAll("git push --force origin feat", "force_ask")
+        self.assertCmdAll("git push -f origin feat", "force_ask")
+        self.assertCmdAll("git push origin main", "force_ask")
+        self.assertCmdAll("git push origin HEAD:master", "force_ask")
+        self.assertCmdAll("git push origin feat-main-fix", "allow")
+        self.assertCmdAll("git reset --hard HEAD~1", "force_ask")
+        self.assertCmdAll("git clean -fd", "force_ask")
+        self.assertCmdAll("docker system prune -af", "force_ask")
+        self.assertCmdAll("docker volume rm data_vol", "force_ask")
+        self.assertCmdAll("psql -c 'DROP TABLE users;'", "force_ask")
+        self.assertCmdAll("psql -c 'TRUNCATE TABLE logs;'", "force_ask")
+        self.assertCmdAll("git status && pytest -q", "allow")
+
+    def test_disable_pause_and_fail_open(self) -> None:
+        self.assertCmdAll("rm -rf /", "allow", env_extra={"AGY_CMD_GUARD_DISABLE": "1"})
+        for label, cmd in self.targets:
+            with self.subTest(paused=label), tempfile.TemporaryDirectory() as sdir:
+                (Path(sdir) / "paused").write_text("1\n", encoding="utf-8")
+                payload = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .env"}}})
+                self.assertEqual(call_hook(cmd, payload, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})["decision"], "allow")
+                self.assertEqual(call_hook(cmd, "{broken", {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})["decision"], "allow")
+
+class AutoCompactTests(unittest.TestCase):
+    def _make_store(self, root: Path, convs: list[dict]) -> Path:
+        import sqlite3
+        app_root = root / "antigravity-cli"
+        app_root.mkdir(parents=True)
+        db = app_root / "conversation_summaries.db"
+        con = sqlite3.connect(db)
+        con.execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text, step_count integer, last_modified_time text,
+                workspace_uris text, status text, parent_conversation_id text,
+                nesting_depth integer, not_fully_idle integer, killed integer
+            )
+        """)
+        for c in convs:
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (c["id"], c.get("title", "t"), c.get("steps", 10), c["mod"],
+                 json.dumps([f"file://{root}"]), c.get("status", "CASCADE_RUN_STATUS_IDLE"),
+                 c.get("parent", ""), c.get("depth", 0), c.get("not_idle", 0), c.get("killed", 0)),
+            )
+            ldir = app_root / "brain" / c["id"] / ".system_generated" / "logs"
+            ldir.mkdir(parents=True)
+            lines = [json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": c["tokens"], "cache_read_tokens": 0})]
+            if c.get("checkpoint"):
+                lines.append(json.dumps({"type": "CHECKPOINT"}))
+            (ldir / "transcript.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if c.get("archived"):
+                ann = app_root / "annotations"
+                ann.mkdir(parents=True, exist_ok=True)
+                (ann / f"{c['id']}.pbtxt").write_text("archived: true\n", encoding="utf-8")
+        con.commit()
+        con.close()
+        return root
+
+    def test_dry_run_filters_candidates(self) -> None:
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+        idle_20m = (now - datetime.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        idle_2m = (now - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome = self._make_store(root / ".gemini", [
+                {"id": "elig-idle", "tokens": 180000, "mod": idle_20m},
+                {"id": "elig-imm", "tokens": 420000, "mod": idle_2m},
+                {"id": "skip-small", "tokens": 90000, "mod": idle_20m},
+                {"id": "skip-active", "tokens": 250000, "mod": idle_20m, "status": "CASCADE_RUN_STATUS_RUNNING"},
+                {"id": "skip-ckpt", "tokens": 250000, "mod": idle_20m, "checkpoint": True},
+                {"id": "skip-arch", "tokens": 250000, "mod": idle_20m, "archived": True},
+                {"id": "skip-sub", "tokens": 250000, "mod": idle_20m, "parent": "p1", "depth": 1},
+            ])
+            env = {**os.environ, "AGY_CONTEXT_GUARD_DATA_DIR": str(root / "state")}
+            p = subprocess.run(
+                [sys.executable, str(SCRIPTS / "auto_compact.py"), "--gemini-dir", str(ghome), "--dry-run", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            out = json.loads(p.stdout)
+            ids = {r["conversationId"] for r in out["results"]}
+            self.assertEqual(ids, {"elig-idle", "elig-imm"})
+
+    def test_stop_hook_fast_path_native_and_python(self) -> None:
+        payload = json.dumps({"conversationId": "c1", "lastUserInput": "done"})
+        targets = [[sys.executable, str(SCRIPTS / "auto_compact.py"), "--stop-hook"]]
+        if NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK):
+            targets.append([str(NATIVE_BIN), "stop-compact"])
+        for cmd in targets:
+            with tempfile.TemporaryDirectory() as sdir:
+                out = call_hook(cmd, payload, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_AUTO_COMPACT": "0"})
+                self.assertEqual(out, {})
+                out2 = call_hook(cmd, json.dumps({"conversationId": "c1", "lastUserInput": "/compact"}), {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_AUTO_COMPACT": "1"})
+                self.assertEqual(out2, {})
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ PY_DISPATCH = {
     "doctor": ("doctor.py", False),
     "audit": ("audit_context_bloat.py", False),
     "bench": ("bench.py", False),
+    "compact": ("auto_compact.py", False),
     "status": ("control.py", True),
     "pause": ("control.py", True),
     "resume": ("control.py", True),
