@@ -15,6 +15,6 @@ if ! command -v "$CC_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
-"$CC_BIN" -O2 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/context_guard.c" -o "$OUT_BIN"
+"$CC_BIN" -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/context_guard.c" -o "$OUT_BIN"
 chmod 755 "$OUT_BIN"
 echo "agy-tune: built native guard at $OUT_BIN"

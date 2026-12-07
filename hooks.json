@@ -19,7 +19,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/session_start.py; done; printf '{}\\n'",
+        "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard session-start || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/session_start.py; done; printf '{}\\n'; }",
         "timeout": 3
       }
     ]

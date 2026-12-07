@@ -1,528 +1,190 @@
 #!/usr/bin/env python3
-"""Read-only Antigravity CLI (agy) environment doctor & optimization finder.
-
-Checks:
-  1. Fake-disabled MCP servers (`"disabled": true` still spawned by agy)
-  2. Full static prefix token budget (rules + all skill roots incl. ~/.agents/skills & plugins)
-  3. Hook health (native C binary compiled/freshness, ask-fallback, wildcard matcher="*")
-  4. State hygiene (0-byte crash logs, log count, read-only disk summary)
-
-Usage:
-  python3 scripts/doctor.py [--workspace PATH] [--json | --agent]
-"""
-
+"""Read-only Antigravity (agy) environment doctor & floor budget analyzer."""
 from __future__ import annotations
-
-import argparse
-import glob
-import json
-import os
-import re
+import argparse, glob, json, os, re
 from pathlib import Path
 
-SEVERITY_RANK = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
-HEAVY_SKILL_TOKENS = 120
-FLOOR_RULES_TOKENS = 400
-FLOOR_SKILLS_TOKENS = 1500
-FLOOR_HOOK_LATENCY_MS = 5
-FLOOR_MCP_ZOMBIES = 0
-
+SEV_RANK = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
+HEAVY_TOK, FLOOR_RULES, FLOOR_SKILLS, FLOOR_HOOK_MS, FLOOR_MCP = 120, 400, 1500, 5, 0
 
 def est_tokens(text: str) -> int:
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    other = len(text) - cjk
-    return int(cjk * 0.75 + other * 0.28)
+    cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+    return int(cjk * 0.75 + (len(text) - cjk) * 0.28)
 
-
-def gemini_home() -> Path:
-    return Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
-
-
-def agents_home() -> Path:
-    return Path(os.environ.get("AGY_AGENTS_HOME") or (Path.home() / ".agents")).expanduser()
-
-
-def _discover_skill_files(root: Path) -> list[Path]:
-    """Discover SKILL.md files up to 2 levels deep, following directory symlinks safely."""
-    if not root.is_dir():
-        return []
-    found: list[Path] = []
-    seen_dirs: set[str] = set()
-
+def _discover_skills(root: Path) -> list[Path]:
+    if not root.is_dir(): return []
+    found, seen = [], set()
     def _scan(cur: Path, depth: int) -> None:
+        try: real = os.path.realpath(cur)
+        except OSError: return
+        if real in seen: return
+        seen.add(real)
+        md = cur / "SKILL.md"
+        if md.is_file(): found.append(md); return
+        if depth >= 2: return
         try:
-            real_dir = os.path.realpath(cur)
-        except OSError:
-            return
-        if real_dir in seen_dirs:
-            return
-        seen_dirs.add(real_dir)
-        direct = cur / "SKILL.md"
-        if direct.is_file():
-            found.append(direct)
-            return
-        if depth >= 2:
-            return
-        try:
-            entries = sorted(cur.iterdir(), key=lambda p: p.name)
-        except OSError:
-            return
-        for entry in entries:
-            if entry.name.startswith(".") or entry.name == "node_modules":
-                continue
-            if entry.is_dir():
-                _scan(entry, depth + 1)
-
+            for e in sorted(cur.iterdir(), key=lambda p: p.name):
+                if not e.name.startswith(".") and e.name != "node_modules" and e.is_dir(): _scan(e, depth + 1)
+        except OSError: pass
     _scan(root, 0)
     return found
 
+def _f(sev: str, cat: str, msg: str, fix: str, tok: int = 0, ms: int = 0, risk: str = "REVIEW") -> dict:
+    return {"severity": sev, "category": cat, "message": msg, "fix": fix, "impact_tokens_est": tok, "impact_ms_est": ms, "risk": risk}
 
-def check_mcp_configs(ghome: Path) -> list[dict]:
-    findings: list[dict] = []
+def check_mcp(ghome: Path) -> list[dict]:
+    out = []
     for rel in ("config/mcp_config.json", "antigravity/mcp_config.json"):
         cfg = ghome / rel
-        if not cfg.is_file():
-            continue
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        servers = data.get("mcpServers") or {}
-        for name, spec in servers.items():
+        if not cfg.is_file(): continue
+        try: servers = json.loads(cfg.read_text(encoding="utf-8")).get("mcpServers") or {}
+        except Exception: continue
+        for nm, spec in servers.items():
             if isinstance(spec, dict) and spec.get("disabled") is True:
-                findings.append({
-                    "severity": "HIGH",
-                    "category": "mcp",
-                    "message": f"Fake-disabled MCP '{name}' in {rel} (agy still spawns disabled stdio servers).",
-                    "fix": f"Move '{name}' to mcp_config.disabled.json and remove it from {rel}.",
-                    "impact_tokens_est": 0,
-                    "impact_ms_est": 300,
-                    "risk": "SAFE_REVERSIBLE",
-                })
-    return findings
+                out.append(_f("HIGH", "mcp", f"Fake-disabled MCP '{nm}' in {rel} (agy still spawns disabled stdio servers).",
+                              f"Move '{nm}' to mcp_config.disabled.json and remove from {rel}.", ms=300, risk="SAFE_REVERSIBLE"))
+    return out
 
-
-def check_prefix_budget(ghome: Path, workspace: Path | None) -> tuple[dict, list[dict]]:
-    findings: list[dict] = []
-    rule_paths = [
-        Path.home() / "AGENTS.md",
-        ghome / "GEMINI.md",
-    ]
-    if workspace:
-        rule_paths.extend([workspace / "AGENTS.md", workspace / "GEMINI.md"])
-    for p in sorted(glob.glob(str(ghome / "config/plugins/*/rules/*.md"))):
-        rule_paths.append(Path(p))
-
-    seen_real: set[str] = set()
-    rules_bytes = rules_tokens = 0
-    for rp in rule_paths:
-        if not rp.is_file():
-            continue
+def check_prefix(ghome: Path, ahome: Path, ws: Path | None) -> tuple[dict, list[dict]]:
+    findings, seen_r, rbytes, rtok = [], set(), 0, 0
+    rpaths = [Path.home() / "AGENTS.md", ghome / "GEMINI.md"]
+    if ws: rpaths += [ws / "AGENTS.md", ws / "GEMINI.md"]
+    rpaths += [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/rules/*.md")))]
+    for rp in rpaths:
+        if not rp.is_file(): continue
         real = os.path.realpath(rp)
-        if real in seen_real:
-            continue
-        seen_real.add(real)
+        if real in seen_r: continue
+        seen_r.add(real)
         txt = rp.read_text(encoding="utf-8", errors="ignore")
-        rules_bytes += len(txt.encode("utf-8"))
-        rules_tokens += est_tokens(txt)
+        rbytes += len(txt.encode("utf-8")); rtok += est_tokens(txt)
 
-    skill_roots: list[tuple[str, Path]] = []
-    if workspace:
-        skill_roots.append(("workspace:.agents/skills", workspace / ".agents/skills"))
-    skill_roots.extend([
-        ("global:~/.agents/skills", agents_home() / "skills"),
-        ("global:~/.gemini/skills", ghome / "skills"),
-        ("global:~/.gemini/config/skills", ghome / "config/skills"),
-        ("cli:~/.gemini/antigravity-cli/skills", ghome / "antigravity-cli/skills"),
-    ])
-    for p in sorted(glob.glob(str(ghome / "config/plugins/*/skills"))):
-        p_path = Path(p)
-        skill_roots.append((f"plugin:{p_path.parent.name}", p_path))
+    sroots = ([("workspace:.agents/skills", ws / ".agents/skills")] if ws else []) + [
+        ("global:~/.agents/skills", ahome / "skills"), ("global:~/.gemini/skills", ghome / "skills"),
+        ("global:~/.gemini/config/skills", ghome / "config/skills"), ("cli:~/.gemini/antigravity-cli/skills", ghome / "antigravity-cli/skills"),
+    ] + [(f"plugin:{Path(p).parent.name}", Path(p)) for p in sorted(glob.glob(str(ghome / "config/plugins/*/skills")))]
 
-    seen_names: dict[str, tuple[str, str]] = {}
-    duplicates: list[dict] = []
-    skill_items: list[dict] = []
-    root_counts: dict[str, int] = {}
-
-    for label, root in skill_roots:
-        mds = _discover_skill_files(root)
-        if mds:
-            root_counts[label] = len(mds)
+    seen_n: dict[str, tuple[str, str]] = {}
+    dups, items, rcounts = [], [], {}
+    for lbl, root in sroots:
+        mds = _discover_skills(root)
+        if mds: rcounts[lbl] = len(mds)
         for md in mds:
-            try:
-                txt = md.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
+            try: txt = md.read_text(encoding="utf-8", errors="ignore")
+            except OSError: continue
             m = re.match(r"^---\s*\n(.*?)\n---", txt, re.S)
             fm = m.group(1) if m else txt[:400]
             nm = re.search(r"^name:\s*(.+)$", fm, re.M)
             name = nm.group(1).strip().strip("\"'") if nm else md.parent.name
             dm = re.search(r"^description:\s*(.*?)(?=^[a-zA-Z0-9_-]+:|\Z)", fm, re.M | re.S)
-            desc = dm.group(1).strip() if dm else ""
-            entry = f"- {name} ({md}): {desc}"
-            tok = est_tokens(entry)
-            real_md = os.path.realpath(md)
-            if name in seen_names:
-                kept_label, kept_real = seen_names[name]
-                dup_kind = "symlink_same_target" if kept_real == real_md else "name_collision"
-                duplicates.append({
-                    "name": name,
-                    "kind": dup_kind,
-                    "kept": kept_label,
-                    "duplicate": label,
-                    "tokens": tok,
-                })
+            entry = f"- {name} ({md}): {dm.group(1).strip() if dm else ''}"
+            tok, real = est_tokens(entry), os.path.realpath(md)
+            if name in seen_n:
+                kl, kr = seen_n[name]
+                dups.append({"name": name, "kind": "symlink_same_target" if kr == real else "name_collision", "kept": kl, "duplicate": lbl, "tokens": tok})
             else:
-                seen_names[name] = (label, real_md)
-                skill_items.append({
-                    "name": name,
-                    "source": label,
-                    "tokens": tok,
-                    "bytes": len(entry.encode("utf-8")),
-                })
+                seen_n[name] = (lbl, real)
+                items.append({"name": name, "source": lbl, "tokens": tok, "bytes": len(entry.encode("utf-8"))})
 
-    skills_tokens = sum(x["tokens"] for x in skill_items)
-    heavy_desc = [x for x in skill_items if x["tokens"] > HEAVY_SKILL_TOKENS]
-    same_target_dups = [d for d in duplicates if d["kind"] == "symlink_same_target"]
-    collision_dups = [d for d in duplicates if d["kind"] == "name_collision"]
+    stok = sum(x["tokens"] for x in items)
+    heavy = [x for x in items if x["tokens"] > HEAVY_TOK]
+    sdups = [d for d in dups if d["kind"] == "symlink_same_target"]
+    cdups = [d for d in dups if d["kind"] == "name_collision"]
+    if sdups: findings.append(_f("MEDIUM", "skills", f"Found {len(sdups)} redundant symlink duplicate(s).", "Move redundant symlinks to .trash/.", tok=sum(d["tokens"] for d in sdups), risk="SAFE_REVERSIBLE"))
+    if cdups: findings.append(_f("MEDIUM", "skills", f"Found {len(cdups)} skill name collision(s).", "Inspect colliding paths and archive unused copies.", tok=sum(d["tokens"] for d in cdups)))
+    if stok > 15000 or len(items) > 80:
+        findings.append(_f("HIGH", "skills", f"Skill frontmatter totals ~{stok} tok/turn across {len(items)} skills.", "Archive low-frequency skills or shorten descriptions.", tok=max(0, stok - 5000)))
+    elif stok > 5000:
+        findings.append(_f("MEDIUM", "skills", f"Skill frontmatter consumes ~{stok} tok/turn across {len(items)} skills.", "Disable unused plugins or archive low-frequency skills.", tok=stok - 3000))
+    if heavy:
+        findings.append(_f("INFO", "skills", f"{len(heavy)} skill(s) exceed {HEAVY_TOK} tok in description.", "Trim verbose SKILL.md descriptions.", tok=sum(x["tokens"] - 80 for x in heavy)))
+    return {"rules_bytes": rbytes, "rules_tokens_est": rtok, "unique_skills": len(items), "skills_tokens_est": stok,
+            "skill_roots": rcounts, "duplicate_skills": dups, "heavy_desc_count": len(heavy),
+            "top_heavy_skills": sorted(items, key=lambda x: x["tokens"], reverse=True)[:5]}, findings
 
-    if same_target_dups:
-        dup_tok = sum(d["tokens"] for d in same_target_dups)
-        findings.append({
-            "severity": "MEDIUM",
-            "category": "skills",
-            "message": f"Found {len(same_target_dups)} redundant symlink duplicate(s) pointing to the same SKILL.md target.",
-            "fix": "Move redundant skill symlinks to .trash/ and keep a single discovery root per skill.",
-            "impact_tokens_est": dup_tok,
-            "impact_ms_est": 0,
-            "risk": "SAFE_REVERSIBLE",
-        })
-    if collision_dups:
-        findings.append({
-            "severity": "MEDIUM",
-            "category": "skills",
-            "message": f"Found {len(collision_dups)} skill name collision(s) across different SKILL.md files.",
-            "fix": "Inspect colliding skill paths and archive unused copies to .trash/.",
-            "impact_tokens_est": sum(d["tokens"] for d in collision_dups),
-            "impact_ms_est": 0,
-            "risk": "REVIEW",
-        })
-    if skills_tokens > 15000 or len(skill_items) > 80:
-        findings.append({
-            "severity": "HIGH",
-            "category": "skills",
-            "message": (
-                f"Skill frontmatter totals ~{skills_tokens} tokens/turn across {len(skill_items)} unique skills "
-                f"(high risk of hitting agy context budget limits and paying compounding prefix tax)."
-            ),
-            "fix": "Archive low-frequency skills out of active roots (~/.agents/skills) or shorten verbose descriptions.",
-            "impact_tokens_est": max(0, skills_tokens - 5000),
-            "impact_ms_est": 0,
-            "risk": "REVIEW",
-        })
-    elif skills_tokens > 5000:
-        findings.append({
-            "severity": "MEDIUM",
-            "category": "skills",
-            "message": f"Skill frontmatter consumes ~{skills_tokens} tokens/turn across {len(skill_items)} skills.",
-            "fix": "Disable unused plugins, collapse flattened router sub-skills, or archive low-frequency skills.",
-            "impact_tokens_est": skills_tokens - 3000,
-            "impact_ms_est": 0,
-            "risk": "REVIEW",
-        })
-    if heavy_desc:
-        findings.append({
-            "severity": "INFO",
-            "category": "skills",
-            "message": f"{len(heavy_desc)} skill(s) exceed {HEAVY_SKILL_TOKENS} tokens in frontmatter description alone.",
-            "fix": "Trim verbose SKILL.md descriptions (keep trigger criteria concise, move details into body).",
-            "impact_tokens_est": sum(x["tokens"] - 80 for x in heavy_desc),
-            "impact_ms_est": 0,
-            "risk": "REVIEW",
-        })
-
-    summary = {
-        "rules_bytes": rules_bytes,
-        "rules_tokens_est": rules_tokens,
-        "unique_skills": len(skill_items),
-        "skills_tokens_est": skills_tokens,
-        "skill_roots": root_counts,
-        "duplicate_skills": duplicates,
-        "heavy_desc_count": len(heavy_desc),
-        "top_heavy_skills": sorted(skill_items, key=lambda x: x["tokens"], reverse=True)[:5],
-    }
-    return summary, findings
-
-
-def check_hooks(ghome: Path, plugin_root: Path) -> list[dict]:
-    findings: list[dict] = []
-    native_bin = plugin_root / "bin/context-guard"
-    c_src = plugin_root / "scripts/context_guard.c"
-    if not (native_bin.is_file() and os.access(native_bin, os.X_OK)):
-        findings.append({
-            "severity": "INFO",
-            "category": "hooks",
-            "message": "agy-tune context-guard is running in Python fallback mode (~25-80ms).",
-            "fix": f"Run '{plugin_root}/scripts/build-native.sh' to compile the ~4.5ms native C binary.",
-            "impact_tokens_est": 0,
-            "impact_ms_est": 50,
-            "risk": "SAFE_REVERSIBLE",
-        })
-    elif c_src.is_file() and native_bin.stat().st_mtime < c_src.stat().st_mtime:
-        findings.append({
-            "severity": "MEDIUM",
-            "category": "hooks",
-            "message": "bin/context-guard is older than scripts/context_guard.c (running stale hook logic).",
-            "fix": f"Rebuild native guard: '{plugin_root}/scripts/build-native.sh'",
-            "impact_tokens_est": 0,
-            "impact_ms_est": 0,
-            "risk": "SAFE_REVERSIBLE",
-        })
-
-    hook_files = [ghome / "config/hooks.json"]
-    for p in sorted(glob.glob(str(ghome / "config/plugins/*/hooks.json"))):
-        hook_files.append(Path(p))
-
-    found_ask_fallback = False
-    wildcard_hooks: list[str] = []
-    for hf in hook_files:
-        if not hf.is_file():
-            continue
-        try:
-            hdata = json.loads(hf.read_text(encoding="utf-8", errors="ignore"))
-        except Exception:
-            continue
-        if not isinstance(hdata, dict):
-            continue
-        for group_name, group in hdata.items():
-            if not isinstance(group, dict) or group.get("enabled") is False:
-                continue
-            for entry in group.get("PreToolUse") or []:
-                if not isinstance(entry, dict):
-                    continue
-                matcher = str(entry.get("matcher") or "").strip()
-                if matcher in ("", "*", ".*"):
-                    wildcard_hooks.append(f"{hf.parent.name}/{group_name}")
-                for h in entry.get("hooks") or []:
+def check_hooks(ghome: Path, proot: Path) -> list[dict]:
+    findings, nbin, csrc = [], proot / "bin/context-guard", proot / "scripts/context_guard.c"
+    if not (nbin.is_file() and os.access(nbin, os.X_OK)):
+        findings.append(_f("INFO", "hooks", "agy-tune running in Python fallback mode (~28ms).", f"Run '{proot}/scripts/build-native.sh'.", ms=50, risk="SAFE_REVERSIBLE"))
+    elif csrc.is_file() and nbin.stat().st_mtime < csrc.stat().st_mtime:
+        findings.append(_f("MEDIUM", "hooks", "bin/context-guard is older than scripts/context_guard.c.", f"Rebuild: '{proot}/scripts/build-native.sh'.", risk="SAFE_REVERSIBLE"))
+    ask_fb, wilds = False, []
+    for hf in [ghome / "config/hooks.json"] + [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/hooks.json")))]:
+        if not hf.is_file(): continue
+        try: hd = json.loads(hf.read_text(encoding="utf-8", errors="ignore"))
+        except Exception: continue
+        if not isinstance(hd, dict): continue
+        for gn, grp in hd.items():
+            if not isinstance(grp, dict) or grp.get("enabled") is False: continue
+            for ent in grp.get("PreToolUse") or []:
+                if not isinstance(ent, dict): continue
+                if str(ent.get("matcher") or "").strip() in ("", "*", ".*"): wilds.append(f"{hf.parent.name}/{gn}")
+                for h in ent.get("hooks") or []:
                     cmd = str(h.get("command") or "") if isinstance(h, dict) else ""
-                    if '{"decision":"ask"}' in cmd and "else" in cmd:
-                        found_ask_fallback = True
-
-    if found_ask_fallback:
-        findings.append({
-            "severity": "MEDIUM",
-            "category": "hooks",
-            "message": "Global hooks.json falls back to {\"decision\":\"ask\"} in an else branch, which can interfere with non-turbo permissions.",
-            "fix": "Change the fallback branch in ~/.gemini/config/hooks.json to return '{}'.",
-            "impact_tokens_est": 0,
-            "impact_ms_est": 0,
-            "risk": "SAFE_REVERSIBLE",
-        })
-    if wildcard_hooks:
-        findings.append({
-            "severity": "INFO",
-            "category": "hooks",
-            "message": f"Wildcard PreToolUse matcher ('*'/'') active in {', '.join(wildcard_hooks)} (fires on every tool call).",
-            "fix": "Narrow the hook matcher to specific tool names (e.g. 'read_file' or 'run_command').",
-            "impact_tokens_est": 0,
-            "impact_ms_est": 20 * len(wildcard_hooks),
-            "risk": "REVIEW",
-        })
+                    if '{"decision":"ask"}' in cmd and "else" in cmd: ask_fb = True
+    if ask_fb: findings.append(_f("MEDIUM", "hooks", 'Global hooks.json falls back to {"decision":"ask"}.', "Change fallback branch to '{}'.", risk="SAFE_REVERSIBLE"))
+    if wilds: findings.append(_f("INFO", "hooks", f"Wildcard PreToolUse matcher in {', '.join(wilds)}.", "Narrow matcher to specific tool names.", ms=20 * len(wilds)))
     return findings
 
+def check_state(ghome: Path) -> tuple[dict, list[dict]]:
+    cdir, ldir = ghome / "antigravity-cli/crashes", ghome / "antigravity-cli/log"
+    zc = sum(1 for p in (cdir.glob("*.log") if cdir.is_dir() else []) if p.is_file() and p.stat().st_size == 0)
+    lc = len(list(ldir.glob("cli-*.log"))) if ldir.is_dir() else 0
+    fs = [_f("INFO", "state", f"{zc} empty (0-byte) crash logs.", "find ~/.gemini/antigravity-cli/crashes -name '*.log' -size 0 -delete", risk="SAFE_REVERSIBLE")] if zc >= 5 else []
+    return {"zero_byte_crashes": zc, "log_files": lc}, fs
 
-def check_state_hygiene(ghome: Path) -> tuple[dict, list[dict]]:
-    findings: list[dict] = []
-    cli_dir = ghome / "antigravity-cli"
-    crashes_dir = cli_dir / "crashes"
-    zero_crashes = 0
-    if crashes_dir.is_dir():
-        for p in crashes_dir.glob("*.log"):
-            try:
-                if p.stat().st_size == 0:
-                    zero_crashes += 1
-            except OSError:
-                pass
-    if zero_crashes >= 5:
-        findings.append({
-            "severity": "INFO",
-            "category": "state",
-            "message": f"{zero_crashes} empty (0-byte) crash placeholder logs in antigravity-cli/crashes/.",
-            "fix": "Clean empty placeholders: find ~/.gemini/antigravity-cli/crashes -name '*.log' -size 0 -delete",
-            "impact_tokens_est": 0,
-            "impact_ms_est": 0,
-            "risk": "SAFE_REVERSIBLE",
-        })
-
-    log_dir = cli_dir / "log"
-    log_count = len(list(log_dir.glob("cli-*.log"))) if log_dir.is_dir() else 0
-    return {"zero_byte_crashes": zero_crashes, "log_files": log_count}, findings
-
-
-def compute_floors(
-    prefix_summary: dict,
-    mcp_findings: list[dict],
-    hook_findings: list[dict],
-) -> dict:
-    """Compute practical lower bounds (floors) and reclaimable headroom before tuning."""
-    rules_cur = int(prefix_summary.get("rules_tokens_est") or 0)
-    skills_cur = int(prefix_summary.get("skills_tokens_est") or 0)
-    total_cur = rules_cur + skills_cur
-    total_floor = FLOOR_RULES_TOKENS + FLOOR_SKILLS_TOKENS
-
-    def _entry(current: int, floor: int) -> dict:
-        reclaimable = max(0, current - floor)
-        headroom_pct = round((reclaimable / current) * 100.0, 1) if current > 0 else 0.0
-        return {
-            "current": current,
-            "floor": floor,
-            "reclaimable": reclaimable,
-            "headroom_pct": headroom_pct,
-        }
-
-    hook_extra_ms = sum(int(f.get("impact_ms_est") or 0) for f in hook_findings)
-    hook_cur_ms = FLOOR_HOOK_LATENCY_MS + hook_extra_ms
-    mcp_zombies = len(mcp_findings)
-
-    rules_b = _entry(rules_cur, FLOOR_RULES_TOKENS)
-    skills_b = _entry(skills_cur, FLOOR_SKILLS_TOKENS)
-    total_b = _entry(total_cur, total_floor)
-    hook_b = _entry(hook_cur_ms, FLOOR_HOOK_LATENCY_MS)
-    mcp_b = _entry(mcp_zombies, FLOOR_MCP_ZOMBIES)
-
-    at_floor = (
-        rules_b["reclaimable"] == 0
-        and skills_b["reclaimable"] == 0
-        and hook_b["reclaimable"] == 0
-        and mcp_b["reclaimable"] == 0
-    )
-    return {
-        "rules_tokens": rules_b,
-        "skills_tokens": skills_b,
-        "total_prefix_tokens": total_b,
-        "hook_latency_ms": hook_b,
-        "mcp_zombies": mcp_b,
-        "at_practical_floor": at_floor,
-    }
-
-
-def sort_findings(findings: list[dict]) -> list[dict]:
-    return sorted(
-        findings,
-        key=lambda f: (
-            SEVERITY_RANK.get(f.get("severity", "INFO"), 9),
-            -(f.get("impact_tokens_est") or 0),
-            -(f.get("impact_ms_est") or 0),
-        ),
-    )
-
+def compute_floors(ps: dict, mf: list[dict], hf: list[dict]) -> dict:
+    def _e(c: int, fl: int) -> dict:
+        rec = max(0, c - fl)
+        return {"current": c, "floor": fl, "reclaimable": rec, "headroom_pct": round(rec * 100.0 / c, 1) if c else 0.0}
+    rc, sc = int(ps["rules_tokens_est"]), int(ps["skills_tokens_est"])
+    rb, sb, tb = _e(rc, FLOOR_RULES), _e(sc, FLOOR_SKILLS), _e(rc + sc, FLOOR_RULES + FLOOR_SKILLS)
+    hb = _e(FLOOR_HOOK_MS + sum(int(f.get("impact_ms_est") or 0) for f in hf), FLOOR_HOOK_MS)
+    mb = _e(len(mf), FLOOR_MCP)
+    return {"rules_tokens": rb, "skills_tokens": sb, "total_prefix_tokens": tb, "hook_latency_ms": hb, "mcp_zombies": mb,
+            "at_practical_floor": rb["reclaimable"] == sb["reclaimable"] == hb["reclaimable"] == mb["reclaimable"] == 0}
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Diagnose Antigravity CLI performance & token bloat.")
-    parser.add_argument("--workspace", default=os.getcwd(), help="Workspace directory to inspect")
-    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit full JSON output")
-    parser.add_argument("--agent", action="store_true", dest="as_agent", help="Emit compact JSON for agent consumption")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="Diagnose Antigravity performance & token bloat.")
+    ap.add_argument("--workspace", default=os.getcwd())
+    ap.add_argument("--json", action="store_true", dest="aj")
+    ap.add_argument("--agent", action="store_true", dest="aa")
+    a = ap.parse_args()
+    gh = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
+    ah = Path(os.environ.get("AGY_AGENTS_HOME") or (Path.home() / ".agents")).expanduser()
+    ws = Path(a.workspace).resolve() if a.workspace else None
+    proot = Path(__file__).resolve().parent.parent
 
-    ghome = gemini_home()
-    workspace = Path(args.workspace).resolve() if args.workspace else None
-    plugin_root = Path(__file__).resolve().parent.parent
+    mf = check_mcp(gh)
+    ps, pf = check_prefix(gh, ah, ws)
+    hf = check_hooks(gh, proot)
+    ss, sf = check_state(gh)
+    findings = sorted(mf + pf + hf + sf, key=lambda f: (SEV_RANK.get(f["severity"], 9), -f["impact_tokens_est"], -f["impact_ms_est"]))
+    floors = compute_floors(ps, mf, hf)
 
-    findings: list[dict] = []
-    mcp_findings = check_mcp_configs(ghome)
-    findings.extend(mcp_findings)
-    prefix_summary, prefix_findings = check_prefix_budget(ghome, workspace)
-    findings.extend(prefix_findings)
-    hook_findings = check_hooks(ghome, plugin_root)
-    findings.extend(hook_findings)
-    state_summary, state_findings = check_state_hygiene(ghome)
-    findings.extend(state_findings)
-    findings = sort_findings(findings)
-    floors = compute_floors(prefix_summary, mcp_findings, hook_findings)
-
-    if args.as_agent:
-        compact = {
-            "metrics": {
-                "rules_tokens_est": prefix_summary["rules_tokens_est"],
-                "skills_tokens_est": prefix_summary["skills_tokens_est"],
-                "unique_skills": prefix_summary["unique_skills"],
-                "duplicate_skills": len(prefix_summary["duplicate_skills"]),
-                "heavy_desc_count": prefix_summary["heavy_desc_count"],
-                "zero_byte_crashes": state_summary["zero_byte_crashes"],
-            },
-            "floors": {
-                "total_prefix_reclaimable_tok": floors["total_prefix_tokens"]["reclaimable"],
-                "total_prefix_headroom_pct": floors["total_prefix_tokens"]["headroom_pct"],
-                "hook_reclaimable_ms": floors["hook_latency_ms"]["reclaimable"],
-                "mcp_zombies": floors["mcp_zombies"]["current"],
-                "at_practical_floor": floors["at_practical_floor"],
-            },
-            "top_proposals": [
-                {
-                    "severity": f["severity"],
-                    "category": f["category"],
-                    "impact_tokens_est": f.get("impact_tokens_est", 0),
-                    "impact_ms_est": f.get("impact_ms_est", 0),
-                    "risk": f.get("risk", "REVIEW"),
-                    "message": f["message"],
-                    "fix": f["fix"],
-                }
-                for f in findings[:6]
-            ],
-            "top_heavy_skills": prefix_summary["top_heavy_skills"],
-        }
-        print(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
+    if a.aa:
+        print(json.dumps({"metrics": {"rules_tokens_est": ps["rules_tokens_est"], "skills_tokens_est": ps["skills_tokens_est"],
+            "unique_skills": ps["unique_skills"], "duplicate_skills": len(ps["duplicate_skills"]),
+            "heavy_desc_count": ps["heavy_desc_count"], "zero_byte_crashes": ss["zero_byte_crashes"]},
+            "floors": {"total_prefix_reclaimable_tok": floors["total_prefix_tokens"]["reclaimable"],
+            "total_prefix_headroom_pct": floors["total_prefix_tokens"]["headroom_pct"],
+            "hook_reclaimable_ms": floors["hook_latency_ms"]["reclaimable"], "mcp_zombies": floors["mcp_zombies"]["current"],
+            "at_practical_floor": floors["at_practical_floor"]}, "top_proposals": findings[:6],
+            "top_heavy_skills": ps["top_heavy_skills"]}, ensure_ascii=False, separators=(",", ":")))
         return 0
-
-    report = {
-        "gemini_home": str(ghome),
-        "workspace": str(workspace) if workspace else None,
-        "prefix": prefix_summary,
-        "floors": floors,
-        "state": state_summary,
-        "findings": findings,
-    }
-
-    if args.as_json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+    if a.aj:
+        print(json.dumps({"gemini_home": str(gh), "workspace": str(ws) if ws else None, "prefix": ps, "floors": floors, "state": ss, "findings": findings}, indent=2, ensure_ascii=False))
         return 0
-
-    print("AGY Tune Doctor Report")
-    print("=" * 60)
-    print(f"Rules prefix   : ~{prefix_summary['rules_tokens_est']} tok ({prefix_summary['rules_bytes']} B)")
-    print(
-        f"Skills prefix  : ~{prefix_summary['skills_tokens_est']} tok "
-        f"({prefix_summary['unique_skills']} unique, {len(prefix_summary['duplicate_skills'])} duplicates, "
-        f"{prefix_summary['heavy_desc_count']} heavy >{HEAVY_SKILL_TOKENS}tok)"
-    )
-    if prefix_summary["skill_roots"]:
-        roots_str = ", ".join(f"{k}={v}" for k, v in prefix_summary["skill_roots"].items())
-        print(f"Skill roots    : {roots_str}")
-    print(f"State hygiene  : {state_summary['log_files']} cli logs, {state_summary['zero_byte_crashes']} empty crash logs")
-    tp = floors["total_prefix_tokens"]
-    hl = floors["hook_latency_ms"]
-    mz = floors["mcp_zombies"]
-    print(
-        f"Floors/headroom: prefix ~{tp['current']}/{tp['floor']} tok "
-        f"(reclaimable ~{tp['reclaimable']} tok, {tp['headroom_pct']}%), "
-        f"hook ~{hl['current']}/{hl['floor']} ms, zombie MCP {mz['current']}/{mz['floor']}"
-    )
-    if floors["at_practical_floor"] and not any(f.get("severity") in ("HIGH", "MEDIUM") for f in findings):
-        print("Tuning status  : [AT PRACTICAL FLOOR] Further micro-tuning yields diminishing returns.")
-    print(f"\nProposals ({len(findings)}, ranked by severity & impact):")
-    if not findings:
-        print("  [OK] No actionable issues detected.")
-    for f in findings:
-        impacts = []
-        if f.get("impact_tokens_est"):
-            impacts.append(f"~{f['impact_tokens_est']} tok/turn")
-        if f.get("impact_ms_est"):
-            impacts.append(f"~{f['impact_ms_est']} ms")
-        tag = f" [{' | '.join(impacts)}]" if impacts else ""
-        print(f"  [{f['severity']}] ({f['category']}, {f.get('risk', 'REVIEW')}){tag} {f['message']}")
-        print(f"         Fix: {f['fix']}")
+    tp, hl, mz = floors["total_prefix_tokens"], floors["hook_latency_ms"], floors["mcp_zombies"]
+    print(f"AGY Tune Doctor Report\n{'='*60}\nRules prefix   : ~{ps['rules_tokens_est']} tok ({ps['rules_bytes']} B)\n"
+          f"Skills prefix  : ~{ps['skills_tokens_est']} tok ({ps['unique_skills']} unique, {len(ps['duplicate_skills'])} dup, {ps['heavy_desc_count']} heavy >{HEAVY_TOK}tok)\n"
+          f"State hygiene  : {ss['log_files']} cli logs, {ss['zero_byte_crashes']} empty crash logs\n"
+          f"Floors/headroom: prefix ~{tp['current']}/{tp['floor']} tok (reclaimable ~{tp['reclaimable']}, {tp['headroom_pct']}%), hook ~{hl['current']}/{hl['floor']} ms, zombie MCP {mz['current']}/{mz['floor']}")
+    if floors["at_practical_floor"] and not any(f["severity"] in ("HIGH", "MEDIUM") for f in findings):
+        print("Tuning status  : [AT PRACTICAL FLOOR]")
+    print(f"\nProposals ({len(findings)}):")
+    for f in findings: print(f"  [{f['severity']}] ({f['category']}, {f['risk']}) {f['message']}\n         Fix: {f['fix']}")
+    if not findings: print("  [OK] No actionable issues detected.")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

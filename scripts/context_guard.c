@@ -1,16 +1,8 @@
-/*
- * agy-tune PreToolUse context-guard hook for read_file (native C99).
- *
- * Blocks unbounded, oversized (>MAX_LINES), invalid-range (start > end),
- * or huge/minified (>MAX_BYTES) text reads so <work_efficiently> cannot
- * trigger context bloat. Fails open on parse/IO errors or binary/media files.
- */
-
+/* agy-tune unified native C99 engine: guard | session-start | audit | status | pause | resume */
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
-
 #include <ctype.h>
-#include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -25,1109 +17,782 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_MAX_LINES 250
-#define DEFAULT_CLAMP_LINES 200
-#define DEFAULT_MAX_BYTES 32768
-#define DEFAULT_DEDUP_SEC 60
-#define DEFAULT_IMAGE_KB 400
-#define OUTLINE_MAX_BYTES 1600
-#define OUTLINE_TIMEOUT_MS 200
+#define DEF_MAX_LINES 250
+#define DEF_CLAMP_LINES 200
+#define DEF_MAX_BYTES 32768
+#define DEF_DEDUP_SEC 60
+#define DEF_IMAGE_KB 400
+#define EVENT_ROTATE_BYTES 262144
 #define MAX_CACHE_ENTRIES 64
-#define EVENT_LOG_MAX_BYTES 262144
-#define MAX_STDIN_BYTES   (2 * 1024 * 1024)
+#define SNAP_MAX_BYTES 800
+#define AUDIT_CACHE_MAGIC 0x41475931u
 
-static const char *const IMAGE_EXTS[] = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", NULL
-};
+static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
+static const char *const BIN_EXTS[] = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL};
+static const char *const CODE_EXTS[] = {".py",".js",".jsx",".ts",".tsx",".mjs",".cjs",".go",".rs",".c",".h",".cc",".cpp",".hpp",".java",".kt",".swift",".rb",".php",".cs",".scala",".lua",NULL};
+static const char *const SKIP_DIRS[] = {".git",".hg",".svn","node_modules","dist","build","__pycache__",".venv","venv",".next",".nuxt","target",".cache","coverage",".trash",".pytest_cache",".mypy_cache",".ruff_cache",NULL};
 
-static const char *const CODE_EXTS[] = {
-    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
-    ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp",
-    ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".scala", ".lua",
-    NULL
-};
-
-static const char *const BINARY_EXTS[] = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
-    ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".m4a",
-    ".zip", ".tar", ".gz", ".7z", ".db", ".sqlite", ".pb", ".woff", ".woff2",
-    NULL
-};
-
-static long env_positive_long(const char *name, long fallback) {
-    const char *v = getenv(name);
-    if (!v || !*v) return fallback;
-    char *end = NULL;
-    long val = strtol(v, &end, 10);
-    if (end == v || *end != '\0' || val <= 0) return fallback;
-    return val;
+static long env_long(const char *k, long def, long minv) {
+    const char *v = getenv(k);
+    if (!v || !*v) return def;
+    char *e = NULL; long n = strtol(v, &e, 10);
+    return (e != v && !*e && n >= minv) ? n : def;
+}
+static bool env_truthy(const char *k) {
+    const char *v = getenv(k);
+    return v && (!strcasecmp(v,"1") || !strcasecmp(v,"true") || !strcasecmp(v,"yes") || !strcasecmp(v,"on"));
+}
+static bool has_ext(const char *p, const char *const *exts) {
+    const char *d = strrchr(p, '.');
+    if (!d) return false;
+    for (int i = 0; exts[i]; i++) if (!strcasecmp(d, exts[i])) return true;
+    return false;
+}
+static bool in_list(const char *s, const char *const *lst) {
+    for (int i = 0; lst[i]; i++) if (!strcmp(s, lst[i])) return true;
+    return false;
+}
+static const char *base_name(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+static void join_path(char *o, size_t c, const char *a, const char *b) {
+    size_t l = strlen(a); snprintf(o, c, "%s%s%s", a, (l && a[l-1]=='/')?"":"/", b);
 }
 
-static long env_nonneg_long(const char *name, long fallback) {
-    const char *v = getenv(name);
-    if (!v || !*v) return fallback;
-    char *end = NULL;
-    long val = strtol(v, &end, 10);
-    if (end == v || *end != '\0' || val < 0) return fallback;
-    return val;
-}
-
-typedef struct {
-    long long ts;
-    char session[128];
-    long start;
-    long end;
-    long long mtime;
-    long long size;
-    char path[4096];
-} ReadCacheEntry;
-
-static void get_state_dir(char *out, size_t out_cap, bool create) {
-    const char *override = getenv("AGY_CONTEXT_GUARD_DATA_DIR");
-    if (override && *override) {
-        snprintf(out, out_cap, "%s", override);
-    } else {
-        const char *plugin_data = getenv("PLUGIN_DATA");
-        if (plugin_data && *plugin_data) {
-            snprintf(out, out_cap, "%s", plugin_data);
-        } else {
-            const char *tmpdir = getenv("TMPDIR");
-            if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
-            size_t tlen = strlen(tmpdir);
-            const char *sep = (tlen > 0 && tmpdir[tlen - 1] == '/') ? "" : "/";
-            snprintf(out, out_cap, "%s%sagy-tune-data-%lu", tmpdir, sep, (unsigned long)getuid());
+static void get_state_dir(char *out, size_t cap, bool create) {
+    const char *v = getenv("AGY_CONTEXT_GUARD_DATA_DIR");
+    if (v && *v) snprintf(out, cap, "%s", v);
+    else if ((v = getenv("PLUGIN_DATA")) && *v) snprintf(out, cap, "%s", v);
+    else {
+        const char *gh = getenv("AGY_HOME"), *hm = getenv("HOME");
+        char pd[4096] = "", par[4096]; struct stat st;
+        if (gh && *gh) snprintf(pd, sizeof(pd), "%s/antigravity-cli/plugin_data/agy-tune", gh);
+        else if (hm && *hm) snprintf(pd, sizeof(pd), "%s/.gemini/antigravity-cli/plugin_data/agy-tune", hm);
+        snprintf(par, sizeof(par), "%s", pd);
+        char *sl = strrchr(par, '/'); if (sl) *sl = '\0';
+        if (pd[0] && (stat(pd, &st) == 0 || stat(par, &st) == 0)) snprintf(out, cap, "%s", pd);
+        else {
+            const char *t = getenv("TMPDIR"); if (!t || !*t) t = "/tmp";
+            size_t l = strlen(t);
+            snprintf(out, cap, "%s%sagy-tune-data-%lu", t, (l && t[l-1]=='/')?"":"/", (unsigned long)getuid());
         }
     }
-    if (create) {
-        mkdir(out, 0700);
-    }
+    if (create) mkdir(out, 0700);
 }
 
-static bool is_paused(void) {
-    char sdir[4096];
-    char ppath[4128];
-    get_state_dir(sdir, sizeof(sdir), false);
-    size_t slen = strlen(sdir);
-    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
-    snprintf(ppath, sizeof(ppath), "%s%spaused", sdir, sep);
-    return access(ppath, F_OK) == 0;
-}
-
-static void fprint_json_escaped_n(FILE *fp, const char *s, size_t max_chars) {
-    size_t n = 0;
-    for (; *s && n < max_chars; s++, n++) {
+static void fprint_jstr(FILE *fp, const char *s, size_t maxc) {
+    for (size_t n = 0; s && *s && n < maxc; s++, n++) {
         unsigned char c = (unsigned char)*s;
-        switch (c) {
-            case '"':  fputs("\\\"", fp); break;
-            case '\\': fputs("\\\\", fp); break;
-            case '\n': fputs("\\n", fp);  break;
-            case '\r': fputs("\\r", fp);  break;
-            case '\t': fputs("\\t", fp);  break;
-            default:
-                if (c < 0x20) {
-                    fprintf(fp, "\\u%04x", c);
-                } else {
-                    fputc(c, fp);
-                }
-        }
+        if (c == '"') fputs("\\\"", fp); else if (c == '\\') fputs("\\\\", fp);
+        else if (c == '\n') fputs("\\n", fp); else if (c == '\r') fputs("\\r", fp);
+        else if (c == '\t') fputs("\\t", fp); else if (c < 0x20) fprintf(fp, "\\u%04x", c);
+        else fputc(c, fp);
     }
 }
 
-static void append_event(const char *action, const char *bname, long start, long end, const char *reason) {
-    char sdir[4096];
-    char log_path[4160];
-    get_state_dir(sdir, sizeof(sdir), true);
-    size_t slen = strlen(sdir);
-    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
-    snprintf(log_path, sizeof(log_path), "%s%sevents.jsonl", sdir, sep);
-
-    struct stat lst;
-    if (stat(log_path, &lst) == 0 && (long long)lst.st_size >= (long long)EVENT_LOG_MAX_BYTES) {
-        char prev_path[4180];
-        snprintf(prev_path, sizeof(prev_path), "%s%sevents.previous.jsonl", sdir, sep);
-        rename(log_path, prev_path);
-    }
-
-    FILE *fp = fopen(log_path, "a");
-    if (!fp) return;
-    fprintf(fp, "{\"ts\":%lld,\"action\":\"", (long long)time(NULL));
-    fprint_json_escaped_n(fp, action, 32);
-    fputs("\",\"file\":\"", fp);
-    fprint_json_escaped_n(fp, bname ? bname : "", 256);
-    fprintf(fp, "\",\"start\":%ld,\"end\":%ld,\"reason\":\"", start, end);
-    fprint_json_escaped_n(fp, reason ? reason : "", 240);
-    fputs("\"}\n", fp);
-    fclose(fp);
-}
-
-static void get_cache_path(char *out, size_t out_cap) {
-    const char *override = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
-    if (override && *override) {
-        snprintf(out, out_cap, "%s", override);
-        return;
-    }
-    char sdir[4096];
-    get_state_dir(sdir, sizeof(sdir), true);
-    size_t slen = strlen(sdir);
-    const char *sep = (slen > 0 && sdir[slen - 1] == '/') ? "" : "/";
-    snprintf(out, out_cap, "%s%sread-cache-%lu.tsv", sdir, sep, (unsigned long)getuid());
-}
-
-static void sanitize_session_key(const char *src, char *out, size_t out_cap) {
-    if (!src || !*src || out_cap == 0) {
-        if (out_cap > 0) snprintf(out, out_cap, "default");
-        return;
-    }
-    size_t len = 0;
-    for (; *src && len + 1 < out_cap; src++) {
-        unsigned char c = (unsigned char)*src;
-        if (c == '\t' || c == '\n' || c == '\r' || c < 0x20) continue;
-        out[len++] = (char)c;
-    }
-    while (len > 0 && out[len - 1] == ' ') len--;
-    size_t lead = 0;
-    while (lead < len && out[lead] == ' ') lead++;
-    if (lead > 0 && lead < len) {
-        memmove(out, out + lead, len - lead);
-        len -= lead;
-    } else if (lead == len) {
-        len = 0;
-    }
-    if (len == 0) {
-        snprintf(out, out_cap, "default");
-    } else {
-        out[len] = '\0';
-    }
-}
-
-static bool check_and_record_dedup(const char *session, const char *path, const char *bname,
-                                   long req_start, long req_end,
-                                   long long mtime, long long size,
-                                   long dedup_sec, char *reason_out, size_t reason_cap) {
-    if (dedup_sec <= 0) return false;
-
-    char cpath[4096];
-    get_cache_path(cpath, sizeof(cpath));
-    char lock_path[4120];
-    snprintf(lock_path, sizeof(lock_path), "%s.lock", cpath);
-    int lock_fd = open(lock_path, O_CREAT | O_RDWR, 0600);
-    if (lock_fd >= 0) {
-        if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-            close(lock_fd);
-            return false;
-        }
-    }
-
-    long long now = (long long)time(NULL);
-
-    ReadCacheEntry *kept = calloc(MAX_CACHE_ENTRIES + 1, sizeof(ReadCacheEntry));
-    if (!kept) {
-        if (lock_fd >= 0) {
-            flock(lock_fd, LOCK_UN);
-            close(lock_fd);
-        }
-        return false;
-    }
-    size_t kept_n = 0;
-    long long dup_age = -1;
-    long dup_start = 0, dup_end = 0;
-
-    FILE *fp = fopen(cpath, "r");
-    if (fp) {
-        char line[4800];
-        while (fgets(line, sizeof(line), fp)) {
-            size_t len = strlen(line);
-            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-                line[--len] = '\0';
-            }
-            char *p1 = strchr(line, '\t');
-            if (!p1) continue;
-            *p1++ = '\0';
-            char *p2 = strchr(p1, '\t');
-            if (!p2) continue;
-            *p2++ = '\0';
-            char *p3 = strchr(p2, '\t');
-            if (!p3) continue;
-            *p3++ = '\0';
-            char *p4 = strchr(p3, '\t');
-            if (!p4) continue;
-            *p4++ = '\0';
-            char *p5 = strchr(p4, '\t');
-            if (!p5) continue;
-            *p5++ = '\0';
-            char *p6 = strchr(p5, '\t');
-            if (!p6) continue;
-            *p6++ = '\0';
-
-            long long ts = strtoll(line, NULL, 10);
-            const char *sess = p1;
-            long s = strtol(p2, NULL, 10);
-            long e = strtol(p3, NULL, 10);
-            long long mt = strtoll(p4, NULL, 10);
-            long long sz = strtoll(p5, NULL, 10);
-            long long age = now - ts;
-            if (age < 0 || age > dedup_sec) continue;
-
-            if (strcmp(sess, session) == 0 && strcmp(p6, path) == 0 &&
-                mt == mtime && sz == size && req_start >= s && req_end <= e) {
-                if (dup_age < 0 || age < dup_age) {
-                    dup_age = age;
-                    dup_start = s;
-                    dup_end = e;
-                }
-            }
-
-            if (kept_n == MAX_CACHE_ENTRIES) {
-                memmove(&kept[0], &kept[1], (MAX_CACHE_ENTRIES - 1) * sizeof(ReadCacheEntry));
-                kept_n = MAX_CACHE_ENTRIES - 1;
-            }
-            kept[kept_n].ts = ts;
-            snprintf(kept[kept_n].session, sizeof(kept[kept_n].session), "%s", sess);
-            kept[kept_n].start = s;
-            kept[kept_n].end = e;
-            kept[kept_n].mtime = mt;
-            kept[kept_n].size = sz;
-            snprintf(kept[kept_n].path, sizeof(kept[kept_n].path), "%s", p6);
-            kept_n++;
-        }
-        fclose(fp);
-    }
-
-    if (dup_age >= 0) {
-        snprintf(reason_out, reason_cap,
-                 "context-guard: duplicate read of %s lines %ld-%ld "
-                 "(unchanged, already covered by lines %ld-%ld read %llds ago within %lds window). "
-                 "Next: reuse content in context, edit the file, or read a different line range.",
-                 bname, req_start, req_end, dup_start, dup_end, dup_age, dedup_sec);
-        append_event("dedup", bname, req_start, req_end, reason_out);
-        free(kept);
-        if (lock_fd >= 0) {
-            flock(lock_fd, LOCK_UN);
-            close(lock_fd);
-        }
-        return true;
-    }
-
-    if (kept_n == MAX_CACHE_ENTRIES) {
-        memmove(&kept[0], &kept[1], (MAX_CACHE_ENTRIES - 1) * sizeof(ReadCacheEntry));
-        kept_n = MAX_CACHE_ENTRIES - 1;
-    }
-    kept[kept_n].ts = now;
-    snprintf(kept[kept_n].session, sizeof(kept[kept_n].session), "%s", session);
-    kept[kept_n].start = req_start;
-    kept[kept_n].end = req_end;
-    kept[kept_n].mtime = mtime;
-    kept[kept_n].size = size;
-    snprintf(kept[kept_n].path, sizeof(kept[kept_n].path), "%s", path);
-    kept_n++;
-
-    char tmp_path[4200];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", cpath, (long)getpid());
-    FILE *out = fopen(tmp_path, "w");
-    if (out) {
-        for (size_t i = 0; i < kept_n; i++) {
-            fprintf(out, "%lld\t%s\t%ld\t%ld\t%lld\t%lld\t%s\n",
-                    kept[i].ts, kept[i].session, kept[i].start, kept[i].end,
-                    kept[i].mtime, kept[i].size, kept[i].path);
-        }
-        if (fclose(out) == 0) {
-            rename(tmp_path, cpath);
-        } else {
-            remove(tmp_path);
-        }
-    }
-
-    free(kept);
-    if (lock_fd >= 0) {
-        flock(lock_fd, LOCK_UN);
-        close(lock_fd);
-    }
-    return false;
-}
-
-static void print_allow(void) {
-    fputs("{\"decision\":\"allow\"}\n", stdout);
-}
-
-static void print_allow_overwrite_range(const char *bname, long start, long end, long orig_end) {
-    char msg[128];
-    snprintf(msg, sizeof(msg), "clamped to %ld-%ld (requested end=%ld)", start, end, orig_end);
-    append_event("clamp", bname, start, end, msg);
-    fprintf(stdout,
-            "{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n",
-            start, end);
-}
-
-static bool is_clamp_mode(void) {
-    const char *m = getenv("AGY_CONTEXT_GUARD_MODE");
-    if (!m || !*m) return true;
-    return strcmp(m, "deny") != 0;
-}
-
-static void print_json_escaped(const char *s) {
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            fputc('\\', stdout);
-            fputc(c, stdout);
-        } else if (c == '\n') {
-            fputs("\\n", stdout);
-        } else if (c == '\r') {
-            fputs("\\r", stdout);
-        } else if (c == '\t') {
-            fputs("\\t", stdout);
-        } else if (c < 0x20) {
-            fprintf(stdout, "\\u%04x", c);
-        } else {
-            fputc(c, stdout);
-        }
-    }
-}
-
-static void print_deny(const char *reason) {
-    fputs("{\"decision\":\"deny\",\"reason\":\"", stdout);
-    print_json_escaped(reason);
-    fputs("\"}\n", stdout);
-}
-
-static void deny_with_event(const char *bname, long start, long end, const char *reason) {
-    append_event("deny", bname, start, end, reason);
-    print_deny(reason);
-}
-
-static const char *base_name(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
-static bool has_ext_in_list(const char *path, const char *const *list) {
-    const char *name = base_name(path);
-    const char *dot = strrchr(name, '.');
-    if (!dot) return false;
-    char ext[16];
-    size_t n = strlen(dot);
-    if (n >= sizeof(ext)) return false;
-    for (size_t i = 0; i <= n; i++) {
-        ext[i] = (char)tolower((unsigned char)dot[i]);
-    }
-    for (int i = 0; list[i]; i++) {
-        if (strcmp(ext, list[i]) == 0) return true;
-    }
-    return false;
-}
-
-static bool is_binary_ext(const char *path) {
-    return has_ext_in_list(path, BINARY_EXTS);
-}
-
-static bool is_image_ext(const char *path) {
-    return has_ext_in_list(path, IMAGE_EXTS);
-}
-
-static bool is_code_ext(const char *path) {
-    return has_ext_in_list(path, CODE_EXTS);
-}
-
-static bool is_outline_enabled(void) {
-    const char *v = getenv("AGY_CONTEXT_GUARD_OUTLINE");
-    if (!v || !*v) return false;
-    while (*v && isspace((unsigned char)*v)) v++;
-    return strcasecmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
-           strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0;
-}
-
-static bool find_ast_grep(char *out, size_t out_cap) {
-    const char *path_env = getenv("PATH");
-    if (path_env && *path_env) {
-        const char *p = path_env;
-        while (*p) {
-            const char *colon = strchr(p, ':');
-            size_t len = colon ? (size_t)(colon - p) : strlen(p);
-            if (len > 0 && len + 10 < out_cap) {
-                memcpy(out, p, len);
-                snprintf(out + len, out_cap - len, "/ast-grep");
-                if (access(out, X_OK) == 0) return true;
-            }
-            if (!colon) break;
-            p = colon + 1;
-        }
-    }
-    const char *fallbacks[] = {"/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep", NULL};
-    for (size_t i = 0; fallbacks[i] != NULL; i++) {
-        if (access(fallbacks[i], X_OK) == 0) {
-            snprintf(out, out_cap, "%s", fallbacks[i]);
-            return true;
-        }
-    }
-    const char *home = getenv("HOME");
-    if (home && *home) {
-        snprintf(out, out_cap, "%s/.local/bin/ast-grep", home);
-        if (access(out, X_OK) == 0) return true;
-    }
-    return false;
-}
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
-}
-
-static bool run_ast_grep_outline(const char *file_path, char *out, size_t out_cap) {
-    if (!is_outline_enabled() || out_cap < 32) return false;
-    char bin_path[1024];
-    if (!find_ast_grep(bin_path, sizeof(bin_path))) return false;
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return false;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return false;
-    }
-    if (pid == 0) {
-        close(pipefd[0]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        char *argv[] = {bin_path, "outline", "--", (char *)file_path, NULL};
-        execv(bin_path, argv);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    size_t limit = (OUTLINE_MAX_BYTES < out_cap - 16) ? OUTLINE_MAX_BYTES : (out_cap - 16);
-    size_t got = 0;
-    bool truncated = false;
-    bool eof_seen = false;
-    long long deadline = now_ms() + OUTLINE_TIMEOUT_MS;
-
+static char *read_stdin_all(char *sbuf, size_t scap, size_t *out_len) {
+    size_t len = 0, cap = scap; char *buf = sbuf;
     for (;;) {
-        long long rem = deadline - now_ms();
-        if (rem <= 0) {
-            break;
+        if (len + 4096 >= cap) {
+            if (cap >= 2*1024*1024) break;
+            size_t nc = cap * 2; char *nb = (buf == sbuf) ? malloc(nc) : realloc(buf, nc);
+            if (!nb) break;
+            if (buf == sbuf) memcpy(nb, sbuf, len);
+            buf = nb; cap = nc;
         }
-        struct pollfd pfd;
-        pfd.fd = pipefd[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, (int)rem);
-        if (pr == 0) {
-            break;
-        }
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        char buf[512];
-        ssize_t n = read(pipefd[0], buf, sizeof(buf));
-        if (n > 0) {
-            if (got < limit) {
-                size_t take = ((size_t)n <= limit - got) ? (size_t)n : (limit - got);
-                memcpy(out + got, buf, take);
-                got += take;
-                if ((size_t)n > take) truncated = true;
-            } else {
-                truncated = true;
-            }
-        } else if (n == 0) {
-            eof_seen = true;
-            break;
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            break;
-        }
+        ssize_t r = read(STDIN_FILENO, buf + len, cap - len - 1);
+        if (r <= 0) break;
+        len += (size_t)r;
     }
-    close(pipefd[0]);
-
-    int status = 0;
-    if (!eof_seen) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        return false;
-    }
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return false;
-    }
-    if (truncated && got > 0) {
-        size_t back = 0;
-        while (got > 0 && back < 4 && ((unsigned char)out[got - 1] & 0xC0) == 0x80) {
-            got--;
-            back++;
-        }
-        if (got > 0 && ((unsigned char)out[got - 1] & 0xC0) == 0xC0) {
-            unsigned char lead = (unsigned char)out[got - 1];
-            size_t expected = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
-            if (back + 1 < expected) got--;
-        }
-    }
-    while (got > 0 && isspace((unsigned char)out[got - 1])) got--;
-    if (got == 0) return false;
-    out[got] = '\0';
-    if (truncated && got + 15 < out_cap) {
-        memcpy(out + got, "\n...(truncated)", 16);
-    }
-    return true;
+    buf[len] = '\0'; if (out_len) *out_len = len; return buf;
 }
 
-static void append_locate_hint(char *reason, size_t cap, const char *path, const char *bname) {
-    size_t len = strlen(reason);
-    if (len >= cap - 1) return;
-    if (is_code_ext(path)) {
-        snprintf(reason + len, cap - len,
-                 " Next: run ast-grep outline %s (or rg -n \"<pattern>\" %s) "
-                 "to locate target lines, then read_file with StartLine/EndLine (<=200 lines).",
-                 bname, bname);
-        char outline[OUTLINE_MAX_BYTES + 32];
-        if (run_ast_grep_outline(path, outline, sizeof(outline))) {
-            len = strlen(reason);
-            if (len < cap - 16) {
-                snprintf(reason + len, cap - len, "\nOutline:\n%s", outline);
-            }
-        }
-    } else {
-        snprintf(reason + len, cap - len,
-                 " Next: locate target lines with rg -n \"<pattern>\" %s, "
-                 "then read_file with StartLine/EndLine (<=200 lines).",
-                 bname);
-    }
-}
-
-/* Minimal JSON navigation helpers (fail-open safe). */
-static const char *skip_ws(const char *p) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    return p;
-}
-
-static const char *parse_json_string(const char *p, char *out, size_t out_cap) {
+/* ---- Minimal JSON scanner ---- */
+static const char *skip_ws(const char *p) { while (*p && isspace((unsigned char)*p)) p++; return p; }
+static const char *parse_jstr(const char *p, char *out, size_t cap) {
     if (*p != '"') return NULL;
-    p++;
-    size_t len = 0;
+    p++; size_t n = 0;
     while (*p && *p != '"') {
-        if (*p == '\\') {
-            p++;
-            if (!*p) return NULL;
-            char ch = *p;
-            if (ch == 'n') ch = '\n';
-            else if (ch == 'r') ch = '\r';
-            else if (ch == 't') ch = '\t';
-            else if (ch == 'b') ch = '\b';
-            else if (ch == 'f') ch = '\f';
-            else if (ch == 'u') {
-                if (isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
-                    isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
-                    char hex[5] = {p[1], p[2], p[3], p[4], '\0'};
-                    unsigned long cp = strtoul(hex, NULL, 16);
-                    p += 4;
-                    if (cp < 0x80) ch = (char)cp;
-                    else ch = '?';
+        if (*p == '\\' && p[1]) {
+            p++; char c = *p;
+            if (c == 'n') c = '\n'; else if (c == 'r') c = '\r'; else if (c == 't') c = '\t';
+            else if (c == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])
+                     && isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                unsigned u = 0;
+                for (int i = 1; i <= 4; i++) u = (u<<4) | (unsigned)(isdigit((unsigned char)p[i])?p[i]-'0':tolower((unsigned char)p[i])-'a'+10);
+                p += 5;
+                if (out && cap) {
+                    if (u < 0x80 && n+1 < cap) out[n++] = (char)u;
+                    else if (u < 0x800 && n+2 < cap) { out[n++]=(char)(0xC0|(u>>6)); out[n++]=(char)(0x80|(u&63)); }
+                    else if (n+3 < cap) { out[n++]=(char)(0xE0|(u>>12)); out[n++]=(char)(0x80|((u>>6)&63)); out[n++]=(char)(0x80|(u&63)); }
                 }
+                continue;
             }
-            if (out && len + 1 < out_cap) out[len++] = ch;
+            if (out && n+1 < cap) out[n++] = c;
             p++;
-        } else {
-            if (out && len + 1 < out_cap) out[len++] = *p;
-            p++;
-        }
+        } else { if (out && n+1 < cap) out[n++] = *p; p++; }
     }
-    if (*p != '"') return NULL;
-    if (out && out_cap > 0) out[len] = '\0';
-    return p + 1;
+    if (out && cap) out[n] = '\0';
+    return (*p == '"') ? p + 1 : NULL;
 }
-
-static const char *skip_json_value(const char *p) {
+static const char *skip_jval(const char *p) {
     p = skip_ws(p);
-    if (!*p) return NULL;
-    if (*p == '"') return parse_json_string(p, NULL, 0);
+    if (*p == '"') return parse_jstr(p, NULL, 0);
     if (*p == '{' || *p == '[') {
-        char open = *p, close = (open == '{') ? '}' : ']';
-        int depth = 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '"') {
-                p = parse_json_string(p, NULL, 0);
-                if (!p) return NULL;
-            } else {
-                if (*p == open) depth++;
-                else if (*p == close) depth--;
-                p++;
-            }
+        char op = *p, cl = (op == '{') ? '}' : ']'; int d = 1;
+        for (p++; *p && d > 0;) {
+            if (*p == '"') { p = parse_jstr(p, NULL, 0); if (!p) return NULL; }
+            else { if (*p == op) d++; else if (*p == cl) d--; p++; }
         }
-        return depth == 0 ? p : NULL;
+        return d == 0 ? p : NULL;
     }
-    while (*p && *p != ',' && *p != '}' && *p != ']' &&
-           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
-        p++;
-    }
+    while (*p && !strchr(",}] \t\r\n", *p)) p++;
     return p;
 }
-
-static const char *find_obj_key(const char *obj, const char *target) {
-    const char *p = skip_ws(obj);
-    if (*p != '{') return NULL;
+static const char *jobj_get(const char *obj, const char *key) {
+    if (!obj) return NULL;
+    const char *p = skip_ws(obj); if (*p != '{') return NULL;
     p = skip_ws(p + 1);
-    if (*p == '}') return NULL;
-    char key[128];
-    while (*p) {
-        p = skip_ws(p);
-        if (*p != '"') return NULL;
-        p = parse_json_string(p, key, sizeof(key));
-        if (!p) return NULL;
-        p = skip_ws(p);
-        if (*p != ':') return NULL;
+    while (*p && *p != '}') {
+        char k[96]; p = parse_jstr(p, k, sizeof(k)); if (!p) return NULL;
+        p = skip_ws(p); if (*p != ':') return NULL;
         p = skip_ws(p + 1);
-        if (strcmp(key, target) == 0) return p;
-        p = skip_json_value(p);
-        if (!p) return NULL;
-        p = skip_ws(p);
-        if (*p == ',') {
-            p++;
-            continue;
-        }
-        if (*p == '}') return NULL;
-        return NULL;
+        if (!strcmp(k, key)) return p;
+        p = skip_jval(p); if (!p) return NULL;
+        p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
     }
     return NULL;
 }
-
-static bool parse_opt_int(const char *val, long *out) {
-    if (!val) return false;
-    val = skip_ws(val);
-    if (strncmp(val, "null", 4) == 0 || strncmp(val, "true", 4) == 0 ||
-        strncmp(val, "false", 5) == 0) {
-        return false;
-    }
-    char buf[64];
-    if (*val == '"') {
-        if (!parse_json_string(val, buf, sizeof(buf))) return false;
-        const char *s = skip_ws(buf);
-        char *end = NULL;
-        long n = strtol(s, &end, 10);
-        if (end == s) return false;
-        while (*end == ' ' || *end == '\t') end++;
-        if (*end != '\0') return false;
-        *out = n;
-        return true;
-    }
-    char *end = NULL;
-    long n = strtol(val, &end, 10);
-    if (end == val) return false;
-    if (*end == '.' || *end == 'e' || *end == 'E') return false;
-    *out = n;
-    return true;
+static bool jval_str(const char *v, char *o, size_t c) { return v && *v == '"' && parse_jstr(v, o, c); }
+static bool jval_long(const char *v, long *o) {
+    if (!v) return false;
+    v = skip_ws(v);
+    if (*v == '"') { char t[48]; if (!parse_jstr(v, t, sizeof(t))) return false; char *e=NULL; long n=strtol(t,&e,10); if (e==t||*e) return false; *o=n; return true; }
+    if (*v != '-' && !isdigit((unsigned char)*v)) return false;
+    char *e = NULL; long n = strtol(v, &e, 10); if (e == v) return false; *o = n; return true;
 }
 
-static long count_lines_up_to(const char *path, long limit, bool *io_err) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        *io_err = true;
-        return 0;
-    }
-    unsigned char buf[16384];
-    long lines = 0;
-    size_t nread = 0;
-    int last_byte = -1;
-    while ((nread = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        last_byte = buf[nread - 1];
-        for (size_t i = 0; i < nread; i++) {
-            if (buf[i] == '\n') {
-                lines++;
-                if (lines > limit) {
-                    fclose(fp);
-                    return lines;
-                }
-            }
-        }
-    }
-    if (ferror(fp)) {
-        *io_err = true;
-        fclose(fp);
-        return 0;
-    }
-    if (last_byte != -1 && last_byte != '\n') {
-        lines++;
-    }
-    fclose(fp);
-    return lines;
-}
+/* ==== 1. PRETOOLUSE CONTEXT-GUARD ==== */
+typedef struct { long long ts, mtime, size; long s, e; char sess[96], path[1024]; } CacheEnt;
 
-static long range_bytes_up_to(const char *path, long start_line, long end_line,
-                              long max_bytes, bool *io_err) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        *io_err = true;
-        return 0;
-    }
-    unsigned char buf[16384];
-    long cur_line = 1;
-    long total = 0;
-    size_t nread = 0;
-    while ((nread = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        for (size_t i = 0; i < nread; i++) {
-            if (cur_line >= start_line && cur_line <= end_line) {
-                total++;
-                if (total > max_bytes) {
-                    fclose(fp);
-                    return total;
-                }
-            }
-            if (buf[i] == '\n') {
-                cur_line++;
-                if (cur_line > end_line) {
-                    fclose(fp);
-                    return total;
-                }
-            }
-        }
-    }
-    if (ferror(fp)) {
-        *io_err = true;
-        fclose(fp);
-        return 0;
-    }
-    fclose(fp);
-    return total;
-}
-
-static void extract_session_key(const char *raw, char *out, size_t out_cap) {
-    static const char *const KEYS[] = {
-        "conversationId", "sessionId", "conversation_id", "session_id", NULL
-    };
-    char buf[128] = {0};
-    for (int i = 0; KEYS[i]; i++) {
-        const char *v = find_obj_key(raw, KEYS[i]);
-        if (v && parse_json_string(v, buf, sizeof(buf)) && *buf) {
-            sanitize_session_key(buf, out, out_cap);
-            return;
-        }
-    }
-    const char *env_v = getenv("AGY_CONTEXT_GUARD_SESSION_ID");
-    if (!env_v || !*env_v) env_v = getenv("ANTIGRAVITY_CONVERSATION_ID");
-    if (!env_v || !*env_v) env_v = getenv("AGY_SESSION_ID");
-    sanitize_session_key(env_v, out, out_cap);
-}
-
-static char *read_all_stdin(void) {
-    size_t cap = 4096, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) return NULL;
-    for (;;) {
-        if (len + 4096 > cap) {
-            if (cap >= MAX_STDIN_BYTES) {
-                free(buf);
-                return NULL;
-            }
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                return NULL;
-            }
-            buf = nb;
-        }
-        size_t n = fread(buf + len, 1, cap - len - 1, stdin);
-        len += n;
-        if (n == 0) break;
-    }
-    buf[len] = '\0';
-    return buf;
-}
-
-int main(void) {
-    if (is_paused()) {
-        print_allow();
-        return 0;
-    }
-
-    char *raw = read_all_stdin();
-    if (!raw || !*raw) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    const char *tc = find_obj_key(raw, "toolCall");
-    if (!tc) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    const char *name_val = find_obj_key(tc, "name");
-    char tool_name[64] = {0};
-    if (!name_val || !parse_json_string(name_val, tool_name, sizeof(tool_name)) ||
-        strcmp(tool_name, "read_file") != 0) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    const char *args = find_obj_key(tc, "args");
-    if (!args) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    const char *path_val = find_obj_key(args, "Path");
-    char path[4096] = {0};
-    if (!path_val || !parse_json_string(path_val, path, sizeof(path)) || !*path) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
+static void append_event(const char *act, const char *bn, long s, long e, const char *rsn) {
+    char sdir[4096], lp[4160]; get_state_dir(sdir, sizeof(sdir), true); join_path(lp, sizeof(lp), sdir, "events.jsonl");
     struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        free(raw);
-        print_allow();
-        return 0;
+    if (stat(lp, &st) == 0 && (long long)st.st_size >= EVENT_ROTATE_BYTES) {
+        char prev[4180]; join_path(prev, sizeof(prev), sdir, "events.previous.jsonl"); rename(lp, prev);
+    }
+    FILE *fp = fopen(lp, "a"); if (!fp) return;
+    fprintf(fp, "{\"ts\":%lld,\"action\":\"", (long long)time(NULL)); fprint_jstr(fp, act, 32);
+    fputs("\",\"file\":\"", fp); fprint_jstr(fp, bn?bn:"", 256);
+    fprintf(fp, "\",\"start\":%ld,\"end\":%ld,\"reason\":\"", s, e); fprint_jstr(fp, rsn?rsn:"", 200);
+    fputs("\"}\n", fp); fclose(fp);
+}
+static void emit_deny(const char *act, const char *bn, long s, long e, const char *rsn) {
+    append_event(act, bn, s, e, rsn);
+    fputs("{\"decision\":\"deny\",\"reason\":\"", stdout); fprint_jstr(stdout, rsn, 2048); puts("\"}");
+}
+static void emit_clamp(const char *bn, long s, long e, const char *rsn) {
+    append_event("clamp", bn, s, e, rsn);
+    printf("{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n", s, e);
+}
+
+static bool check_dedup(const char *sess, const char *path, long s, long e, long long mt, long long sz, long win, long *ds, long *de, long long *age) {
+    if (win <= 0) return false;
+    char cp[4160]; const char *ov = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
+    if (ov && *ov) snprintf(cp, sizeof(cp), "%s", ov);
+    else { char sd[4096], fn[64]; get_state_dir(sd, sizeof(sd), true); snprintf(fn, sizeof(fn), "read-cache-%lu.tsv", (unsigned long)getuid()); join_path(cp, sizeof(cp), sd, fn); }
+    int fd = open(cp, O_RDWR | O_CREAT, 0600); if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return false; }
+    CacheEnt ents[MAX_CACHE_ENTRIES + 1]; int n = 0; long long now = (long long)time(NULL);
+    FILE *fp = fdopen(dup(fd), "r");
+    if (fp) {
+        char ln[2048];
+        while (fgets(ln, sizeof(ln), fp) && n < MAX_CACHE_ENTRIES) {
+            CacheEnt ce;
+            if (sscanf(ln, "%lld\t%95[^\t]\t%ld\t%ld\t%lld\t%lld\t%1023[^\n]", &ce.ts, ce.sess, &ce.s, &ce.e, &ce.mtime, &ce.size, ce.path) == 7
+                && now - ce.ts <= win && now >= ce.ts - 5) ents[n++] = ce;
+        }
+        fclose(fp);
+    }
+    bool hit = false;
+    for (int i = n - 1; i >= 0; i--) {
+        if (!strcmp(ents[i].sess, sess) && !strcmp(ents[i].path, path) && ents[i].mtime == mt && ents[i].size == sz && ents[i].s <= s && ents[i].e >= e) {
+            *ds = ents[i].s; *de = ents[i].e; *age = now >= ents[i].ts ? now - ents[i].ts : 0; hit = true; break;
+        }
+    }
+    if (!hit) {
+        if (n >= MAX_CACHE_ENTRIES) { memmove(ents, ents + 1, (MAX_CACHE_ENTRIES - 1) * sizeof(CacheEnt)); n = MAX_CACHE_ENTRIES - 1; }
+        CacheEnt *ce = &ents[n++]; ce->ts = now; ce->s = s; ce->e = e; ce->mtime = mt; ce->size = sz;
+        snprintf(ce->sess, sizeof(ce->sess), "%s", sess); snprintf(ce->path, sizeof(ce->path), "%s", path);
+        if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0) {
+            FILE *wfp = fdopen(dup(fd), "w");
+            if (wfp) { for (int i = 0; i < n; i++) fprintf(wfp, "%lld\t%s\t%ld\t%ld\t%lld\t%lld\t%s\n", ents[i].ts, ents[i].sess, ents[i].s, ents[i].e, ents[i].mtime, ents[i].size, ents[i].path); fclose(wfp); }
+        }
+    }
+    flock(fd, LOCK_UN); close(fd); return hit;
+}
+
+static void scan_file_lb(const char *path, long stop_l, long stop_b, long *ol, long *ob) {
+    *ol = *ob = 0; int fd = open(path, O_RDONLY); if (fd < 0) return;
+    char b[32768]; long l = 0, by = 0; int lnl = 1; ssize_t r;
+    while ((r = read(fd, b, sizeof(b))) > 0) {
+        by += (long)r;
+        for (ssize_t i = 0; i < r; i++) if (b[i] == '\n') l++;
+        lnl = (b[r - 1] == '\n');
+        if (l > stop_l && by > stop_b) break;
+    }
+    if (by > 0 && !lnl) l++;
+    close(fd); *ol = l; *ob = by;
+}
+
+static long range_bytes_cap(const char *path, long s, long e, long cap) {
+    int fd = open(path, O_RDONLY); if (fd < 0) return 0;
+    char b[32768]; long cur = 1, acc = 0; ssize_t r;
+    while ((r = read(fd, b, sizeof(b))) > 0) {
+        for (ssize_t i = 0; i < r; i++) {
+            if (cur >= s && cur <= e && ++acc > cap) { close(fd); return acc; }
+            if (b[i] == '\n' && ++cur > e) { close(fd); return acc; }
+        }
+    }
+    close(fd); return acc;
+}
+
+static void try_outline(const char *path, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!env_truthy("AGY_CONTEXT_GUARD_OUTLINE") || !has_ext(path, CODE_EXTS)) return;
+    const char *bs[] = {"/opt/homebrew/bin/ast-grep","/usr/local/bin/ast-grep","/usr/bin/ast-grep",NULL}, *ag = NULL;
+    for (int i = 0; bs[i]; i++) if (access(bs[i], X_OK) == 0) { ag = bs[i]; break; }
+    if (!ag) return;
+    int pfd[2]; if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) { close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]); int d=open("/dev/null",O_WRONLY); if(d>=0){dup2(d,2);close(d);} execl(ag,"ast-grep","outline",path,(char*)NULL); _exit(127); }
+    close(pfd[1]); if (pid < 0) { close(pfd[0]); return; }
+    size_t len = 0; struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+    while (len + 1 < cap && poll(&pf, 1, 180) > 0) { ssize_t r = read(pfd[0], out + len, cap - 1 - len); if (r <= 0) break; len += (size_t)r; }
+    close(pfd[0]); int st = 0; if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); waitpid(pid, &st, 0); }
+    while (len > 0 && ((unsigned char)out[len-1] & 0xC0) == 0x80) len--;
+    out[len] = '\0';
+}
+
+static int cmd_guard(void) {
+    char sd[4096], pp[4128]; get_state_dir(sd, sizeof(sd), false); join_path(pp, sizeof(pp), sd, "paused");
+    if (access(pp, F_OK) == 0) { puts("{\"decision\":\"allow\"}"); return 0; }
+    char sbuf[65536]; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
+    if (!slen) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
+
+    char tname[64] = "", path[4096] = "", sess[96] = "default";
+    const char *args = NULL, *tc = jobj_get(raw, "toolCall");
+    if (tc && *tc == '{') { jval_str(jobj_get(tc, "name"), tname, sizeof(tname)); args = jobj_get(tc, "args"); }
+    else { jval_str(jobj_get(raw, "tool_name"), tname, sizeof(tname)); args = jobj_get(raw, "tool_input"); }
+    if (strcmp(tname, "read_file") || !args || *args != '{') { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
+
+    const char *sv = jobj_get(raw, "conversationId"); if (!sv) sv = jobj_get(raw, "sessionId"); if (!sv) sv = jobj_get(raw, "session_id");
+    if (!jval_str(sv, sess, sizeof(sess)) || !sess[0]) {
+        const char *es = getenv("AGY_CONTEXT_GUARD_SESSION_ID"); if (!es || !*es) es = getenv("AGY_SESSION_ID");
+        snprintf(sess, sizeof(sess), "%s", (es && *es) ? es : "default");
+    }
+    for (char *q = sess; *q; q++) if (*q == '\t' || *q == '\n' || *q == '\r') *q = '_';
+    const char *pv = jobj_get(args, "Path"); if (!pv) pv = jobj_get(args, "path");
+    if (!jval_str(pv, path, sizeof(path)) || !path[0]) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
+
+    long s_l = 0, e_l = 0, b_off = 0, ctx_t = 0;
+    bool hs = jval_long(jobj_get(args, "StartLine"), &s_l) || jval_long(jobj_get(args, "start_line"), &s_l);
+    bool he = jval_long(jobj_get(args, "EndLine"), &e_l) || jval_long(jobj_get(args, "end_line"), &e_l);
+    bool hb = jval_long(jobj_get(args, "ByteOffset"), &b_off) || jval_long(jobj_get(args, "byte_offset"), &b_off);
+    if (!jval_long(jobj_get(raw, "contextTokens"), &ctx_t)) jval_long(jobj_get(raw, "context_tokens"), &ctx_t);
+    if (raw != sbuf) free(raw);
+
+    struct stat st; if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { puts("{\"decision\":\"allow\"}"); return 0; }
+    long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1);
+    long mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
+    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0);
+    long ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
+    const char *me = getenv("AGY_CONTEXT_GUARD_MODE"); bool clamp = !(me && !strcasecmp(me, "deny"));
+    const char *bn = base_name(path); char msg[1600];
+
+    if (has_ext(path, IMG_EXTS)) {
+        if (ik > 0 && ctx_t >= 120000 && (long long)st.st_size > (long long)ik * 1024) {
+            snprintf(msg, sizeof(msg), "context-guard: blocked %lldKB image %s at %ldk ctx (>%ldKB). Next: delegate to subagent.", (long long)st.st_size/1024, bn, ctx_t/1000, ik);
+            emit_deny("deny", bn, 0, 0, msg); return 0;
+        }
+        puts("{\"decision\":\"allow\"}"); return 0;
+    }
+    if (has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
+    if ((hs && s_l <= 0) || (he && e_l <= 0) || (hs && he && s_l > e_l)) {
+        snprintf(msg, sizeof(msg), "context-guard: invalid range %ld-%ld for %s. Next: use 1-based StartLine<=EndLine.", s_l, e_l, bn);
+        emit_deny("deny", bn, s_l, e_l, msg); return 0;
     }
 
-    if (is_image_ext(path)) {
-        long img_kb = env_nonneg_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEFAULT_IMAGE_KB);
-        if (img_kb > 0) {
-            static const char *const TKEYS[] = {"transcriptPath", "transcript_path", NULL};
-            char tpath[4096] = {0};
-            for (int i = 0; TKEYS[i]; i++) {
-                const char *tv = find_obj_key(raw, TKEYS[i]);
-                if (tv && parse_json_string(tv, tpath, sizeof(tpath)) && *tpath) break;
-                tpath[0] = '\0';
-            }
-            if (*tpath) {
-                struct stat tst;
-                if (stat(tpath, &tst) == 0 && (long long)tst.st_size >= (long long)img_kb * 1024LL) {
-                    char ireason[1024];
-                    const char *ibname = base_name(path);
-                    snprintf(ireason, sizeof(ireason),
-                             "context-guard: reading image %s in a long session (transcript %lldKB >= %ldKB) "
-                             "risks prompt-cache invalidation and TTFT spikes. "
-                             "Next: delegate image inspection to a read-only subagent and return text findings.",
-                             ibname, (long long)(tst.st_size / 1024), img_kb);
-                    deny_with_event(ibname, 0, 0, ireason);
-                    free(raw);
-                    return 0;
+    long eff_s = hs ? s_l : 1, eff_e = e_l, cl_span = DEF_CLAMP_LINES < ml ? DEF_CLAMP_LINES : ml;
+    if (!hb && !hs && !he) {
+        long fl = 0, fb = 0; scan_file_lb(path, ml, mb, &fl, &fb);
+        if (fl > ml) {
+            if (clamp && range_bytes_cap(path, 1, cl_span, mb) <= mb) { emit_clamp(bn, 1, cl_span, "clamped unbounded read"); return 0; }
+            char outl[1200]; try_outline(path, outl, sizeof(outl));
+            snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.%s%s", bn, ml, outl[0]?"\nOutline:\n":"", outl);
+            emit_deny("deny", bn, 1, fl, msg); return 0;
+        }
+        if (fb > mb) {
+            snprintf(msg, sizeof(msg), "context-guard: %s is %ldB (>%ldB, minified). Next: use rg/jq/head -c.", bn, fb, mb);
+            emit_deny("deny", bn, 1, fl, msg); return 0;
+        }
+        eff_e = fl > 0 ? fl : 1;
+    } else if (!hb && he) {
+        long sp = eff_e - eff_s + 1;
+        if (sp > ml) {
+            long ce = eff_s + cl_span - 1;
+            if (clamp && range_bytes_cap(path, eff_s, ce, mb) <= mb) { emit_clamp(bn, eff_s, ce, "clamped oversized span"); return 0; }
+            snprintf(msg, sizeof(msg), "context-guard: span %ld-%ld (%ldL) >%ldL on %s. Next: read <=200L.", eff_s, eff_e, sp, ml, bn);
+            emit_deny("deny", bn, eff_s, eff_e, msg); return 0;
+        }
+        if (range_bytes_cap(path, eff_s, eff_e, mb) > mb) {
+            snprintf(msg, sizeof(msg), "context-guard: slice %ld-%ld of %s >%ldB. Next: narrow range or use rg.", eff_s, eff_e, bn, mb);
+            emit_deny("deny", bn, eff_s, eff_e, msg); return 0;
+        }
+    } else if (!hb && hs && !he) {
+        long ce = eff_s + cl_span - 1;
+        if (clamp && range_bytes_cap(path, eff_s, ce, mb) <= mb) { emit_clamp(bn, eff_s, ce, "clamped open-ended read"); return 0; }
+        snprintf(msg, sizeof(msg), "context-guard: open-ended StartLine=%ld on %s. Next: set EndLine<=%ld.", eff_s, bn, ce);
+        emit_deny("deny", bn, eff_s, 0, msg); return 0;
+    }
+    if (!hb && eff_e > 0) {
+        long d_s = 0, d_e = 0; long long age = 0;
+        if (check_dedup(sess, path, eff_s, eff_e, (long long)st.st_mtime, (long long)st.st_size, ds, &d_s, &d_e, &age)) {
+            snprintf(msg, sizeof(msg), "context-guard: duplicate read of %s lines %ld-%ld (covered by %ld-%ld %llds ago). Next: reuse context.", bn, eff_s, eff_e, d_s, d_e, age);
+            emit_deny("dedup", bn, eff_s, eff_e, msg); return 0;
+        }
+    }
+    puts("{\"decision\":\"allow\"}"); return 0;
+}
+
+/* ==== 2. SESSION-START SNAPSHOT (~1.5ms, zero Python/git fork) ==== */
+static bool read_git_branch(const char *cwd, char *out, size_t cap) {
+    char cur[4096]; snprintf(cur, sizeof(cur), "%s", cwd);
+    for (int d = 0; d < 6; d++) {
+        char dg[4120], gd[4120] = ""; join_path(dg, sizeof(dg), cur, ".git"); struct stat st;
+        if (stat(dg, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) snprintf(gd, sizeof(gd), "%s", dg);
+            else if (S_ISREG(st.st_mode)) {
+                FILE *f = fopen(dg, "r");
+                if (f) {
+                    char ln[1024];
+                    if (fgets(ln, sizeof(ln), f) && !strncmp(ln, "gitdir:", 7)) {
+                        char *p = ln + 7; while (*p == ' ' || *p == '\t') p++; p[strcspn(p, "\r\n")] = '\0';
+                        if (*p == '/') snprintf(gd, sizeof(gd), "%s", p); else join_path(gd, sizeof(gd), cur, p);
+                    }
+                    fclose(f);
                 }
             }
         }
-    }
-
-    if (is_binary_ext(path)) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    long max_lines = env_positive_long("AGY_CONTEXT_GUARD_MAX_LINES", DEFAULT_MAX_LINES);
-    long max_bytes = env_positive_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEFAULT_MAX_BYTES);
-    long dedup_sec = env_nonneg_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEFAULT_DEDUP_SEC);
-    long clamp_lines = (max_lines < DEFAULT_CLAMP_LINES) ? max_lines : DEFAULT_CLAMP_LINES;
-    bool clamp_mode = is_clamp_mode();
-
-    long start = 0, end = 0, byte_offset = 0;
-    bool has_start = parse_opt_int(find_obj_key(args, "StartLine"), &start);
-    bool has_end = parse_opt_int(find_obj_key(args, "EndLine"), &end);
-    bool has_bo = parse_opt_int(find_obj_key(args, "ByteOffset"), &byte_offset);
-    bool has_byte_offset = has_bo && byte_offset > 0;
-    if (!has_start && has_end) {
-        start = 1;
-        has_start = true;
-    }
-
-    char session[128];
-    extract_session_key(raw, session, sizeof(session));
-    if (has_byte_offset) {
-        char suffix[32];
-        snprintf(suffix, sizeof(suffix), "#bo=%ld", byte_offset);
-        size_t slen = strlen(suffix);
-        size_t max_base = (sizeof(session) - 1 > slen) ? (sizeof(session) - 1 - slen) : 0;
-        size_t base_len = strlen(session);
-        if (base_len > max_base) base_len = max_base;
-        memcpy(session + base_len, suffix, slen + 1);
-    }
-
-    char reason[3072];
-    const char *bname = base_name(path);
-
-    if (has_start && has_end) {
-        if (start < 1 || end < start) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: invalid line range (%ld-%ld) for %s. "
-                     "Next: provide 1-based StartLine <= EndLine (<=200 lines per slice).",
-                     start, end, bname);
-            deny_with_event(bname, start, end, reason);
-            free(raw);
-            return 0;
+        if (gd[0]) {
+            char hp[4160], hd[256] = ""; join_path(hp, sizeof(hp), gd, "HEAD");
+            FILE *f = fopen(hp, "r"); if (!f) return false;
+            if (fgets(hd, sizeof(hd), f)) hd[strcspn(hd, "\r\n")] = '\0'; fclose(f);
+            if (!strncmp(hd, "ref: refs/heads/", 16)) snprintf(out, cap, "%s", hd + 16);
+            else if (!strncmp(hd, "ref: ", 5)) snprintf(out, cap, "%s", hd + 5);
+            else snprintf(out, cap, "%.12s", hd[0] ? hd : "HEAD");
+            return true;
         }
-        long span = end - start + 1;
-        bool was_clamped = false;
-        long eff_end = end;
-        if (span > max_lines) {
-            if (!clamp_mode) {
-                snprintf(reason, sizeof(reason),
-                         "context-guard: requested %ld lines (%ld-%ld) of %s (%lld bytes), exceeding %ld-line cap.",
-                         span, start, end, bname, (long long)st.st_size, max_lines);
-                append_locate_hint(reason, sizeof(reason), path, bname);
-                deny_with_event(bname, start, end, reason);
-                free(raw);
-                return 0;
-            }
-            eff_end = start + clamp_lines - 1;
-            was_clamped = true;
-        }
-        if (!has_byte_offset && (long long)st.st_size > (long long)max_bytes) {
-            bool bio_err = false;
-            long slice_bytes = range_bytes_up_to(path, start, eff_end, max_bytes, &bio_err);
-            if (!bio_err && slice_bytes > max_bytes) {
-                snprintf(reason, sizeof(reason),
-                         "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
-                         "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                         start, eff_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-                deny_with_event(bname, start, eff_end, reason);
-                free(raw);
-                return 0;
+        char *sl = strrchr(cur, '/'); if (!sl || sl == cur) break; *sl = '\0';
+    }
+    return false;
+}
+typedef struct { char name[128]; bool is_dir; } DirEnt;
+static int cmp_de(const void *a, const void *b) {
+    const DirEnt *x = a, *y = b; return x->is_dir != y->is_dir ? (y->is_dir - x->is_dir) : strcmp(x->name, y->name);
+}
+static bool is_dated(const char *n) {
+    return strlen(n)>11 && isdigit((unsigned char)n[0]) && isdigit((unsigned char)n[3]) && n[4]=='-' && n[7]=='-' && n[10]=='_';
+}
+
+static int cmd_session_start(void) {
+    if (env_truthy("AGY_SESSION_START_DISABLED")) { puts("{}"); return 0; }
+    char sbuf[16384], cwd[4096] = ""; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
+    if (slen) {
+        const char *ws = jobj_get(raw, "workspacePaths"); if (!ws) ws = jobj_get(raw, "workspace_paths");
+        if (ws && *ws == '[') jval_str(skip_ws(ws + 1), cwd, sizeof(cwd));
+        const char *ks[] = {"cwd","workspace","workspacePath","workspace_path","root",NULL};
+        for (int i = 0; ks[i] && !cwd[0]; i++) jval_str(jobj_get(raw, ks[i]), cwd, sizeof(cwd));
+    }
+    if (raw != sbuf) free(raw);
+    if (!cwd[0] && !getcwd(cwd, sizeof(cwd))) { puts("{}"); return 0; }
+    size_t cl = strlen(cwd); while (cl > 1 && cwd[cl-1] == '/') cwd[--cl] = '\0';
+    struct stat cst; const char *hm = getenv("HOME");
+    if (stat(cwd, &cst) != 0 || !S_ISDIR(cst.st_mode) || !strcmp(cwd,"/") || !strcmp(cwd,"/Users")
+        || !strcmp(cwd,"/home") || !strcmp(cwd,"/System") || !strcmp(cwd,"/tmp") || !strcmp(cwd,"/private/tmp")
+        || (hm && !strcmp(cwd, hm))) { puts("{}"); return 0; }
+
+    char out[2048], br[128], ml[512] = ""; int pos = snprintf(out, sizeof(out), "[agy-tune snapshot] project=%s", base_name(cwd)), mp = 0;
+    if (read_git_branch(cwd, br, sizeof(br))) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ngit: %s", br);
+
+    char pkgp[4120]; join_path(pkgp, sizeof(pkgp), cwd, "package.json");
+    FILE *pf = fopen(pkgp, "r");
+    if (pf) {
+        char pb[16384]; size_t pr = fread(pb, 1, sizeof(pb)-1, pf); fclose(pf); pb[pr] = '\0';
+        const char *sc = jobj_get(pb, "scripts");
+        if (sc && *sc == '{') {
+            const char *p = skip_ws(sc + 1); int cnt = 0;
+            while (*p && *p != '}' && cnt < 8) {
+                char k[64]; p = parse_jstr(p, k, sizeof(k)); if (!p) break;
+                p = skip_ws(p); if (*p != ':') break; p = skip_jval(p + 1); if (!p) break;
+                mp += snprintf(ml + mp, sizeof(ml) - (size_t)mp, "%s%s", cnt++ ? "," : "npm: ", k);
+                p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
             }
         }
-        if (check_and_record_dedup(session, path, bname, start, eff_end,
-                                   (long long)st.st_mtime, (long long)st.st_size,
-                                   dedup_sec, reason, sizeof(reason))) {
-            print_deny(reason);
-            free(raw);
-            return 0;
-        }
-        if (was_clamped) {
-            print_allow_overwrite_range(bname, start, eff_end, end);
-        } else {
-            print_allow();
-        }
-        free(raw);
-        return 0;
     }
+    const char *mk[] = {"pyproject.toml","Makefile","Cargo.toml","go.mod",NULL};
+    for (int i = 0; mk[i]; i++) { char fp[4120]; join_path(fp, sizeof(fp), cwd, mk[i]); if (access(fp, F_OK) == 0) mp += snprintf(ml + mp, sizeof(ml) - (size_t)mp, "%s%s", mp ? " | " : "", mk[i]); }
+    if (mp) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\nmanifests: %s", ml);
 
-    if (has_start && start < 1) {
-        snprintf(reason, sizeof(reason),
-                 "context-guard: invalid StartLine (%ld) for %s. Next: use 1-based line numbers.",
-                 start, bname);
-        deny_with_event(bname, start, 0, reason);
-        free(raw);
-        return 0;
-    }
-
-    long effective_start = (has_start && start > 1) ? start : 1;
-
-    if (!has_byte_offset && effective_start == 1 && (long long)st.st_size > (long long)max_bytes) {
-        if (!clamp_mode) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: %s is %lld bytes (>%ld-byte cap for unbounded read).",
-                     bname, (long long)st.st_size, max_bytes);
-            append_locate_hint(reason, sizeof(reason), path, bname);
-            deny_with_event(bname, 1, 0, reason);
-            free(raw);
-            return 0;
+    DIR *dp = opendir(cwd);
+    if (dp) {
+        DirEnt ents[64]; int n = 0, dated = 0; struct dirent *de;
+        while ((de = readdir(dp)) && n < 64) {
+            const char *nm = de->d_name;
+            if (in_list(nm, SKIP_DIRS) || (nm[0]=='.' && strcmp(nm,".agents") && strcmp(nm,".github"))) continue;
+            if (is_dated(nm)) { dated++; continue; }
+            char fp[4120]; join_path(fp, sizeof(fp), cwd, nm); struct stat st;
+            if (lstat(fp, &st) != 0) continue;
+            snprintf(ents[n].name, sizeof(ents[n].name), "%s", nm); ents[n++].is_dir = S_ISDIR(st.st_mode);
         }
-        long clamped_end = clamp_lines;
-        bool bio_err = false;
-        long slice_bytes = range_bytes_up_to(path, 1, clamped_end, max_bytes, &bio_err);
-        if (!bio_err && slice_bytes > max_bytes) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: lines 1-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
-                     "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                     clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-            deny_with_event(bname, 1, clamped_end, reason);
-            free(raw);
-            return 0;
-        }
-        if (check_and_record_dedup(session, path, bname, 1, clamped_end,
-                                   (long long)st.st_mtime, (long long)st.st_size,
-                                   dedup_sec, reason, sizeof(reason))) {
-            print_deny(reason);
-            free(raw);
-            return 0;
-        }
-        print_allow_overwrite_range(bname, 1, clamped_end, 0);
-        free(raw);
-        return 0;
-    }
-
-    long need_limit = effective_start - 1 + max_lines;
-    bool io_err = false;
-    long lines = count_lines_up_to(path, need_limit, &io_err);
-    if (io_err) {
-        free(raw);
-        print_allow();
-        return 0;
-    }
-
-    long remaining = lines - (effective_start - 1);
-    if (remaining > max_lines) {
-        if (!clamp_mode) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: %s has >%ld lines (%lld bytes, >%ld lines from line %ld).",
-                     bname, need_limit, (long long)st.st_size, max_lines, effective_start);
-            append_locate_hint(reason, sizeof(reason), path, bname);
-            deny_with_event(bname, effective_start, 0, reason);
-            free(raw);
-            return 0;
-        }
-        long clamped_end = effective_start + clamp_lines - 1;
-        if (!has_byte_offset && (long long)st.st_size > (long long)max_bytes) {
-            bool bio_err = false;
-            long slice_bytes = range_bytes_up_to(path, effective_start, clamped_end, max_bytes, &bio_err);
-            if (!bio_err && slice_bytes > max_bytes) {
-                snprintf(reason, sizeof(reason),
-                         "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
-                         "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                         effective_start, clamped_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-                deny_with_event(bname, effective_start, clamped_end, reason);
-                free(raw);
-                return 0;
+        closedir(dp); qsort(ents, (size_t)n, sizeof(DirEnt), cmp_de);
+        if (n > 0) {
+            pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ntree: ");
+            for (int i = 0; i < n && i < 18 && pos < SNAP_MAX_BYTES - 48; i++) {
+                if (i) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, ", ");
+                pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s%s", ents[i].name, ents[i].is_dir ? "/" : "");
+                if (ents[i].is_dir) {
+                    char sdp[4120]; join_path(sdp, sizeof(sdp), cwd, ents[i].name); DIR *sub = opendir(sdp);
+                    if (sub) {
+                        char sn[3][64]; int sc = 0; struct dirent *se;
+                        while ((se = readdir(sub)) && sc < 3) if (se->d_name[0]!='.' && !in_list(se->d_name, SKIP_DIRS)) snprintf(sn[sc++], 64, "%s", se->d_name);
+                        closedir(sub);
+                        if (sc) { pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "["); for (int j=0;j<sc;j++) pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "%s%s", j?",":"", sn[j]); pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "]"); }
+                    }
+                }
             }
-        }
-        if (check_and_record_dedup(session, path, bname, effective_start, clamped_end,
-                                   (long long)st.st_mtime, (long long)st.st_size,
-                                   dedup_sec, reason, sizeof(reason))) {
-            print_deny(reason);
-            free(raw);
-            return 0;
-        }
-        print_allow_overwrite_range(bname, effective_start, clamped_end, lines);
-        free(raw);
-        return 0;
-    }
-
-    long effective_end = (lines > effective_start) ? lines : effective_start;
-    if (!has_byte_offset && effective_start > 1 && (long long)st.st_size > (long long)max_bytes) {
-        bool bio_err = false;
-        long slice_bytes = range_bytes_up_to(path, effective_start, effective_end, max_bytes, &bio_err);
-        if (!bio_err && slice_bytes > max_bytes) {
-            snprintf(reason, sizeof(reason),
-                     "context-guard: lines %ld-%ld of %s exceed %ld-byte cap (%ld+ bytes, file %lld bytes). "
-                     "Next: read a narrower slice or inspect with rg / ByteOffset.",
-                     effective_start, effective_end, bname, max_bytes, slice_bytes, (long long)st.st_size);
-            deny_with_event(bname, effective_start, effective_end, reason);
-            free(raw);
-            return 0;
+            if (dated && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d dated)", dated);
         }
     }
-
-    if (check_and_record_dedup(session, path, bname, effective_start, effective_end,
-                               (long long)st.st_mtime, (long long)st.st_size,
-                               dedup_sec, reason, sizeof(reason))) {
-        print_deny(reason);
-        free(raw);
-        return 0;
-    }
-
-    free(raw);
-    print_allow();
+    if (pos > SNAP_MAX_BYTES) { pos = SNAP_MAX_BYTES - 16; while (pos > 0 && ((unsigned char)out[pos] & 0xC0) == 0x80) pos--; strcpy(out + pos, "\n...(truncated)"); }
+    fputs("{\"systemMessage\":\"", stdout); fprint_jstr(stdout, out, SNAP_MAX_BYTES); puts("\"}");
     return 0;
+}
+
+/* ==== 3. CONTROL PLANE (status / pause / resume) ==== */
+static int cmd_pause_resume(bool p, bool aj) {
+    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), p); join_path(sent, sizeof(sent), sd, "paused");
+    if (p) {
+        FILE *f = fopen(sent, "w"); if (f) { fprintf(f, "%lld\n", (long long)time(NULL)); fclose(f); }
+        if (aj) { fputs("{\"status\":\"paused\",\"sentinel\":\"", stdout); fprint_jstr(stdout, sent, 4096); puts("\"}"); }
+        else printf("agy-tune: context-guard paused (%s). Run 'resume' to re-enable.\n", sent);
+    } else {
+        bool ex = (access(sent, F_OK) == 0); if (ex) unlink(sent);
+        if (aj) { printf("{\"status\":\"active\",\"was_paused\":%s,\"sentinel\":\"", ex?"true":"false"); fprint_jstr(stdout, sent, 4096); puts("\"}"); }
+        else printf("agy-tune: context-guard %s.\n", ex ? "resumed" : "already active");
+    }
+    return 0;
+}
+typedef struct { long long ts; char act[16], file[128]; long s, e; } EvRec;
+static int cmd_status(int tail, bool aj, bool aa) {
+    char sd[4096], sent[4128], lp[4160]; get_state_dir(sd, sizeof(sd), false);
+    join_path(sent, sizeof(sent), sd, "paused"); join_path(lp, sizeof(lp), sd, "events.jsonl");
+    bool paused = (access(sent, F_OK) == 0);
+    int cc = 0, cd = 0, cu = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
+    FILE *f = fopen(lp, "r");
+    if (f) {
+        char ln[2048];
+        while (fgets(ln, sizeof(ln), f)) {
+            char act[16] = "", fn[128] = ""; long s = 0, e = 0, ts = 0;
+            jval_str(jobj_get(ln, "action"), act, sizeof(act));
+            if (!strcmp(act,"clamp")) cc++; else if (!strcmp(act,"deny")) cd++; else if (!strcmp(act,"dedup")) cu++; else continue;
+            jval_str(jobj_get(ln, "file"), fn, sizeof(fn)); jval_long(jobj_get(ln, "start"), &s); jval_long(jobj_get(ln, "end"), &e); jval_long(jobj_get(ln, "ts"), &ts);
+            EvRec *r = &ring[rcnt++ % rcap]; r->ts = ts; r->s = s; r->e = e; snprintf(r->act, 16, "%s", act); snprintf(r->file, 128, "%s", fn);
+        }
+        fclose(f);
+    }
+    int shown = rcnt < rcap ? rcnt : rcap, si = rcnt > rcap ? rcnt - rcap : 0;
+    const char *mode = getenv("AGY_CONTEXT_GUARD_MODE"); if (!mode || !*mode) mode = "clamp";
+    long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
+    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0), ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
+    if (aa) {
+        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu);
+        int st = shown > 5 ? shown - 5 : 0;
+        for (int i = st; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"action\":\"%s\",\"file\":\"", i>st?",":"", r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"range\":\"%ld-%ld\"}", r->s, r->e); }
+        puts("]}"); return 0;
+    }
+    if (aj) {
+        printf("{\"state\":\"%s\",\"paused\":%s,\"runtime\":\"native-c\",\"state_dir\":\"", paused?"paused":"active", paused?"true":"false");
+        fprint_jstr(stdout, sd, 4096);
+        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d},\"recent_events\":[",
+               mode, ml, mb, ds, ik, env_truthy("AGY_CONTEXT_GUARD_OUTLINE")?"true":"false", cc, cd, cu);
+        for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"ts\":%lld,\"action\":\"%s\",\"file\":\"", i?",":"", r->ts, r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"start\":%ld,\"end\":%ld}", r->s, r->e); }
+        puts("]}"); return 0;
+    }
+    printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d\n",
+           paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu);
+    if (shown) {
+        printf("  Recent (%d):\n", shown);
+        for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; time_t tt=(time_t)r->ts; struct tm t; localtime_r(&tt,&t); printf("    [%02d:%02d:%02d] %s %s (%ld-%ld)\n", t.tm_hour, t.tm_min, t.tm_sec, r->act, r->file, r->s, r->e); }
+    } else puts("  Recent    : none recorded yet (allow fast-path writes zero logs)");
+    return 0;
+}
+
+/* ==== 4. FAST INCREMENTAL TRANSCRIPT AUDIT (~3ms hot / ~35ms cold) ==== */
+enum { T_READ=0, T_CMD=1, T_EDIT=2, T_WRITE=3, T_GREP=4, T_OTHER=5, T_CNT=6 };
+static const char *const T_NAMES[T_CNT] = {"read_file","run_command","edit_file","write_file","grep_search","other"};
+typedef struct {
+    char conv_id[40], date[12];
+    long long mtime, fsize;
+    long first_turn_ctx, first_edit_ctx, peak_ctx;
+    int has_edit, first_edit_reads, max_par_reads, unb200, span250, reminders;
+    int total_cmds, unthrot_cmds, denies, clamps, retries, turns, long_imgs, spills, stalls;
+    long long in_tok, cache_tok, out_tok, tool_chars[T_CNT];
+} SessRow;
+
+static int tool_bucket(const char *nm) { for (int i = 0; i < T_OTHER; i++) if (!strcmp(nm, T_NAMES[i])) return i; return T_OTHER; }
+static long parse_iso_sec(const char *s) {
+    struct tm t; memset(&t, 0, sizeof(t));
+    if (sscanf(s, "%d-%d-%dT%d:%d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec) != 6) return -1;
+    t.tm_year -= 1900; t.tm_mon -= 1; return (long)timegm(&t);
+}
+static bool has_unthrot(const char *c) {
+    if (!(strstr(c,"rg ")||strstr(c,"find ")||strstr(c,"git diff")||strstr(c,"ls "))) return false;
+    return !(strstr(c,"| head")||strstr(c,"| tail")||strstr(c,"| wc")||strstr(c," -l")||strstr(c,"--count")||strstr(c,"maxdepth"));
+}
+/* Fast single-field extraction by key literal (avoids re-scanning 100KB content) */
+static bool fast_long(const char *ln, const char *needle, long *out) {
+    const char *p = strstr(ln, needle);
+    if (!p) return false;
+    p = skip_ws(p + strlen(needle));
+    return jval_long(p, out);
+}
+static bool fast_str(const char *ln, const char *needle, char *out, size_t cap) {
+    const char *p = strstr(ln, needle);
+    if (!p) return false;
+    p = skip_ws(p + strlen(needle));
+    return jval_str(p, out, cap);
+}
+
+static bool analyze_transcript(const char *fp, const char *cid, long long mt, long long sz, SessRow *r) {
+    FILE *f = fopen(fp, "r"); if (!f) return false;
+    static char io_buf[131072]; setvbuf(f, io_buf, _IOFBF, sizeof(io_buf));
+    memset(r, 0, sizeof(*r)); snprintf(r->conv_id, sizeof(r->conv_id), "%.39s", cid); r->mtime = mt; r->fsize = sz;
+    size_t lcap = 65536; char *ln = malloc(lcap); if (!ln) { fclose(f); return false; }
+    int pend_b[64], ph = 0, pt = 0, nden = 0; char pend_p[64][256], den_p[16][256]; long prev_s = -1;
+    ssize_t llen;
+    while ((llen = getline(&ln, &lcap, f)) > 0) {
+        if (!r->date[0]) {
+            char ts[32] = "";
+            if (fast_str(ln, "\"created_at\":", ts, sizeof(ts)) && strlen(ts) >= 10) { memcpy(r->date, ts, 10); r->date[10] = '\0'; }
+        }
+        if (strstr(ln, "\"GENERIC\"")) {
+            int b = T_OTHER; const char *tp = "";
+            if (ph < pt) { b = pend_b[ph]; tp = pend_p[ph]; ph++; }
+            /* Fast content length estimate without O(N) unescaping */
+            const char *cp = strstr(ln, "\"content\":");
+            if (cp) { long est = (long)(llen - (cp - ln) - 14); if (est > 0) r->tool_chars[b] += est; }
+            if (strstr(ln, "context-guard:")) { r->denies++; if (tp[0] && nden < 16) snprintf(den_p[nden++], 256, "%s", tp); }
+            else if (b == T_READ && strstr(ln, "A pre-tool hook changed the arguments")) r->clamps++;
+            if (strstr(ln, "output was truncated due to being too long") || strstr(ln, ".system_generated/steps/")) r->spills++;
+        } else if (strstr(ln, "\"PLANNER_RESPONSE\"")) {
+            r->turns++;
+            long it = 0, ct = 0, ot = 0;
+            fast_long(ln, "\"input_tokens\":", &it); fast_long(ln, "\"cache_read_tokens\":", &ct); fast_long(ln, "\"output_tokens\":", &ot);
+            r->in_tok += it; r->cache_tok += ct; r->out_tok += ot;
+            long ctx = it + ct;
+            if (ctx > 0 && !r->first_turn_ctx) r->first_turn_ctx = ctx;
+            if (ctx > r->peak_ctx) r->peak_ctx = ctx;
+            char ts[32] = "";
+            if (fast_str(ln, "\"created_at\":", ts, sizeof(ts))) { long s = parse_iso_sec(ts); if (s >= 0) { if (prev_s >= 0 && s - prev_s > 60) r->stalls++; prev_s = s; } }
+            int treads = 0; bool tedit = false; ph = pt = 0;
+            const char *tcs = strstr(ln, "\"tool_calls\":");
+            if (tcs) {
+                tcs = skip_ws(tcs + 13);
+                if (*tcs == '[') {
+                    const char *p = skip_ws(tcs + 1);
+                    while (*p && *p != ']') {
+                        if (*p == '{') {
+                            char tnm[48] = "", path[256] = ""; jval_str(jobj_get(p, "name"), tnm, sizeof(tnm));
+                            const char *ag = jobj_get(p, "args");
+                            if (ag && *ag == '{' && (!strcmp(tnm,"read_file")||!strcmp(tnm,"edit_file")||!strcmp(tnm,"write_file")))
+                                jval_str(jobj_get(ag, "Path"), path, sizeof(path));
+                            if (pt < 64) { pend_b[pt] = tool_bucket(tnm); snprintf(pend_p[pt++], 256, "%s", path); }
+                            if (!strcmp(tnm,"edit_file") || !strcmp(tnm,"write_file")) tedit = true;
+                            else if (!strcmp(tnm,"read_file")) {
+                                treads++; if (!r->has_edit) r->first_edit_reads++;
+                                if (path[0]) {
+                                    if (ctx >= 120000 && has_ext(path, IMG_EXTS)) r->long_imgs++;
+                                    for (int k = 0; k < nden; k++) if (!strcmp(den_p[k], path)) { r->retries++; break; }
+                                }
+                                long sl = 0, el = 0; bool hs = ag && jval_long(jobj_get(ag,"StartLine"),&sl), he = ag && jval_long(jobj_get(ag,"EndLine"),&el);
+                                if (hs && he) { if (el - sl + 1 > 250) r->span250++; }
+                                else if (path[0] && !has_ext(path, BIN_EXTS)) {
+                                    struct stat fst;
+                                    if (stat(path, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 200) {
+                                        long fl = 0, fb = 0; scan_file_lb(path, 200, 1000000, &fl, &fb); if (fl > 200) r->unb200++;
+                                    }
+                                }
+                            } else if (!strcmp(tnm,"run_command")) {
+                                r->total_cmds++; char cmd[512] = "";
+                                if (ag && jval_str(jobj_get(ag,"CommandLine"), cmd, sizeof(cmd)) && has_unthrot(cmd)) r->unthrot_cmds++;
+                            }
+                        }
+                        p = skip_jval(p); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+                    }
+                }
+            }
+            nden = 0; if (treads > r->max_par_reads) r->max_par_reads = treads;
+            if (tedit && !r->has_edit) { r->has_edit = 1; r->first_edit_ctx = ctx; }
+        } else if (strstr(ln, "\"SYSTEM_MESSAGE\"")) {
+            if (strstr(ln, "work efficiently") || strstr(ln, "Work efficiently")) r->reminders++;
+        }
+    }
+    free(ln); fclose(f); return r->date[0] != '\0';
+}
+
+static int cmp_long(const void *a, const void *b) { long x=*(const long*)a, y=*(const long*)b; return (x>y)-(x<y); }
+static int cmp_rctx(const void *a, const void *b) { long x=((const SessRow*)a)->first_edit_ctx, y=((const SessRow*)b)->first_edit_ctx; return (y>x)-(y<x); }
+static int cmp_rdat(const void *a, const void *b) { int c=strcmp(((const SessRow*)a)->date,((const SessRow*)b)->date); return c?c:strcmp(((const SessRow*)a)->conv_id,((const SessRow*)b)->conv_id); }
+static int cmp_rcid(const void *a, const void *b) { return strcmp(((const SessRow*)a)->conv_id, ((const SessRow*)b)->conv_id); }
+
+static int cmd_audit(int argc, char **argv) {
+    const char *since = "2026-01-01"; int top = 8; bool aj = false, aa = false;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i],"--since") && i+1<argc) since = argv[++i];
+        else if (!strcmp(argv[i],"--top") && i+1<argc) top = atoi(argv[++i]);
+        else if (!strcmp(argv[i],"--json")) aj = true;
+        else if (!strcmp(argv[i],"--agent")) aa = true;
+    }
+    const char *gh = getenv("AGY_HOME"), *hm = getenv("HOME"); char bdir[4096], cfile[4160];
+    if (gh && *gh) snprintf(bdir, sizeof(bdir), "%s/antigravity-cli/brain", gh);
+    else snprintf(bdir, sizeof(bdir), "%s/.gemini/antigravity-cli/brain", hm ? hm : "");
+    snprintf(cfile, sizeof(cfile), "%s/.agy-tune-audit-cache.bin", bdir);
+
+    /* Load binary incremental cache (validated by conv_id + mtime + fsize) */
+    SessRow *cached = NULL; size_t ccnt = 0;
+    FILE *cf = fopen(cfile, "rb");
+    if (cf) {
+        uint32_t mag = 0, cnt = 0;
+        if (fread(&mag, 4, 1, cf) == 1 && mag == AUDIT_CACHE_MAGIC && fread(&cnt, 4, 1, cf) == 1 && cnt < 50000) {
+            cached = malloc(cnt * sizeof(SessRow));
+            if (cached && fread(cached, sizeof(SessRow), cnt, cf) == cnt) ccnt = cnt;
+            else { free(cached); cached = NULL; }
+        }
+        fclose(cf);
+    }
+
+    size_t rcap = 128, rcnt = 0, acap = 128, acnt = 0;
+    SessRow *rows = malloc(rcap * sizeof(SessRow)), *all_valid = malloc(acap * sizeof(SessRow));
+    bool dirty_cache = false;
+    DIR *dp = opendir(bdir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            if (de->d_name[0] == '.') continue;
+            char tp[4200]; snprintf(tp, sizeof(tp), "%s/%s/.system_generated/logs/transcript.jsonl", bdir, de->d_name);
+            struct stat st; if (stat(tp, &st) != 0) continue;
+            SessRow cur, key; memset(&key, 0, sizeof(key)); snprintf(key.conv_id, sizeof(key.conv_id), "%.39s", de->d_name);
+            SessRow *hit = cached ? bsearch(&key, cached, ccnt, sizeof(SessRow), cmp_rcid) : NULL;
+            bool ok = false;
+            if (hit && hit->mtime == (long long)st.st_mtime && hit->fsize == (long long)st.st_size) { cur = *hit; ok = true; }
+            else { ok = analyze_transcript(tp, de->d_name, (long long)st.st_mtime, (long long)st.st_size, &cur); dirty_cache = true; }
+            if (ok) {
+                if (acnt == acap) { acap *= 2; all_valid = realloc(all_valid, acap * sizeof(SessRow)); }
+                all_valid[acnt++] = cur;
+                if (strcmp(cur.date, since) >= 0) {
+                    if (rcnt == rcap) { rcap *= 2; rows = realloc(rows, rcap * sizeof(SessRow)); }
+                    rows[rcnt++] = cur;
+                }
+            }
+        }
+        closedir(dp);
+    }
+    if (dirty_cache && acnt > 0) {
+        qsort(all_valid, acnt, sizeof(SessRow), cmp_rcid);
+        char tmpc[4180]; snprintf(tmpc, sizeof(tmpc), "%s.tmp.%d", cfile, (int)getpid());
+        FILE *wf = fopen(tmpc, "wb");
+        if (wf) { uint32_t mag = AUDIT_CACHE_MAGIC, cnt = (uint32_t)acnt; fwrite(&mag,4,1,wf); fwrite(&cnt,4,1,wf); fwrite(all_valid,sizeof(SessRow),acnt,wf); fclose(wf); rename(tmpc, cfile); }
+    }
+    free(cached); free(all_valid);
+
+    SessRow *coding = malloc((rcnt+1)*sizeof(SessRow)); long *ctxs = malloc((rcnt+1)*sizeof(long)), *ft = malloc((rcnt+1)*sizeof(long));
+    size_t ncod = 0, nft = 0; long long s_in=0, s_ca=0, s_out=0, tch[T_CNT]={0}, tot_c=0;
+    int par3=0, unb=0, sp250=0, rem=0, tcmd=0, ucmd=0, gden=0, gclm=0, gret=0, limg=0, spl=0, stl=0;
+    for (size_t i = 0; i < rcnt; i++) {
+        SessRow *r = &rows[i];
+        if (r->first_turn_ctx > 0) ft[nft++] = r->first_turn_ctx;
+        if (r->has_edit) { coding[ncod] = *r; ctxs[ncod++] = r->first_edit_ctx; if (r->max_par_reads > 3) par3++; }
+        unb+=r->unb200; sp250+=r->span250; rem+=r->reminders; tcmd+=r->total_cmds; ucmd+=r->unthrot_cmds;
+        gden+=r->denies; gclm+=r->clamps; gret+=r->retries; limg+=r->long_imgs; spl+=r->spills; stl+=r->stalls;
+        s_in+=r->in_tok; s_ca+=r->cache_tok; s_out+=r->out_tok;
+        for (int b = 0; b < T_CNT; b++) { tch[b] += r->tool_chars[b]; tot_c += r->tool_chars[b]; }
+    }
+    qsort(ctxs, ncod, sizeof(long), cmp_long); qsort(ft, nft, sizeof(long), cmp_long);
+    long ft_med = nft ? ft[nft/2] : 0, fe_med = ncod ? ctxs[ncod/2] : 0, fe_max = ncod ? ctxs[ncod-1] : 0;
+    long long sc = 0; for (size_t i = 0; i < ncod; i++) sc += ctxs[i];
+    long fe_avg = ncod ? (long)(sc / (long long)ncod) : 0;
+    long fe_p90 = ncod ? ctxs[(size_t)(ncod*0.9) < ncod ? (size_t)(ncod*0.9) : ncod-1] : 0;
+    bool ht = ncod >= 2; long em = 0, rm = 0; double dpct = 0.0; size_t en = 0, rn = 0;
+    if (ht) {
+        qsort(coding, ncod, sizeof(SessRow), cmp_rdat);
+        size_t mid = ncod/2; en = mid; rn = ncod - mid;
+        long *ec = malloc(en*sizeof(long)), *rc = malloc(rn*sizeof(long));
+        for (size_t i=0;i<en;i++) ec[i]=coding[i].first_edit_ctx;
+        for (size_t i=0;i<rn;i++) rc[i]=coding[mid+i].first_edit_ctx;
+        qsort(ec,en,sizeof(long),cmp_long); qsort(rc,rn,sizeof(long),cmp_long);
+        em = ec[en/2]; rm = rc[rn/2]; dpct = em ? (double)(rm-em)*100.0/(double)em : 0.0; free(ec); free(rc);
+    }
+    qsort(coding, ncod, sizeof(SessRow), cmp_rctx);
+    double cpct = (s_in+s_ca) ? (double)s_ca*100.0/(double)(s_in+s_ca) : 0.0;
+    long long saved = (long long)(gclm+gden)*2500, quota = (long long)((double)s_in+0.1*(double)s_ca+5.0*(double)s_out);
+
+    if (aa || aj) {
+        printf("{\"since\":\"%s\",\"total_sessions\":%zu,\"coding_sessions\":%zu,\"first_turn_ctx_median\":%ld,\"first_edit_ctx_avg\":%ld,\"first_edit_ctx_median\":%ld,\"first_edit_ctx_p90\":%ld,", since, rcnt, ncod, ft_med, fe_avg, fe_med, fe_p90);
+        if (ht) printf("\"trend\":{\"earlier_sessions\":%zu,\"recent_sessions\":%zu,\"earlier_first_edit_median\":%ld,\"recent_first_edit_median\":%ld,\"delta_pct\":%.1f},", en, rn, em, rm, dpct);
+        else fputs("\"trend\":null,", stdout);
+        printf("\"parallel_gt3_sessions\":%d,\"unbounded_gt200_reads\":%d,\"oversized_gt250_slices\":%d,\"work_efficiently_reminders\":%d,\"total_cmds\":%d,\"unthrottled_cmds\":%d,\"guard_denies\":%d,\"guard_clamps\":%d,\"guard_retries\":%d,\"est_guard_saved_tokens\":%lld,\"cache_hit_pct\":%.1f,\"est_billable_quota\":%lld,\"long_ctx_image_reads\":%d,\"output_spills\":%d,\"stalls_gt60s\":%d,\"tool_output_share_pct\":{",
+               par3, unb, sp250, rem, tcmd, ucmd, gden, gclm, gret, saved, cpct, quota, limg, spl, stl);
+        for (int b=0;b<T_CNT;b++) printf("%s\"%s\":%.1f", b?",":"", T_NAMES[b], tot_c?(double)tch[b]*100.0/(double)tot_c:0.0);
+        fputs("},\"top_sessions\":[", stdout);
+        int lim = (int)ncod < (aa?5:top) ? (int)ncod : (aa?5:top);
+        for (int i=0;i<lim;i++) { SessRow *r=&coding[i]; printf("%s{\"date\":\"%s\",\"conv_id\":\"%.8s\",\"first_turn_ctx\":%ld,\"first_edit_ctx\":%ld,\"peak_ctx\":%ld,\"unthrottled_cmds\":%d}", i?",":"", r->date, r->conv_id, r->first_turn_ctx, r->first_edit_ctx, r->peak_ctx, r->unthrot_cmds); }
+        puts("]}");
+    } else {
+        printf("Since %s: total=%zu, coding=%zu\n", since, rcnt, ncod);
+        if (rcnt) {
+            printf("  First-turn base ctx (StaticPrefix est): median=%.1fk\n", ft_med/1000.0);
+            if (ncod) {
+                printf("  First-edit ctx: avg=%.1fk, median=%.1fk, p90=%.1fk, max=%.1fk\n", fe_avg/1000.0, fe_med/1000.0, fe_p90/1000.0, fe_max/1000.0);
+                printf("  Sessions >3 parallel read_file: %d/%zu (%.1f%%)\n", par3, ncod, par3*100.0/(double)ncod);
+            }
+            printf("  Unbounded >200L text reads: %d, Oversized >250L slices: %d\n", unb, sp250);
+            printf("  Commands: %d total, %d unthrottled; work_efficiently reminders: %d\n", tcmd, ucmd, rem);
+            printf("  context-guard hits: clamps=%d, denies=%d, same-file retries=%d, est saved~%.1fk tokens\n", gclm, gden, gret, saved/1000.0);
+            printf("  Cache & Quota: cache_hit=%.1f%%, stalls(>60s)=%d, long_ctx_imgs=%d, spills=%d, est_quota~%.2fM eq\n", cpct, stl, limg, spl, (double)quota/1e6);
+            if (ht) printf("  Period trend (first-edit median): earlier(%zu)=%.1fk -> recent(%zu)=%.1fk (%+.1f%%)\n", en, em/1000.0, rn, rm/1000.0, dpct);
+            if (ncod && top > 0) {
+                printf("\nTop %d coding sessions by first-edit ctx:\n", top);
+                int lim = (int)ncod < top ? (int)ncod : top;
+                for (int i=0;i<lim;i++) { SessRow *r=&coding[i]; printf("  %s %.8s base=%.1fk ctx=%.1fk peak=%.1fk reads=%d parMax=%d unthrotCmd=%d unb200=%d span250=%d\n", r->date, r->conv_id, r->first_turn_ctx/1000.0, r->first_edit_ctx/1000.0, r->peak_ctx/1000.0, r->first_edit_reads, r->max_par_reads, r->unthrot_cmds, r->unb200, r->span250); }
+            }
+        }
+    }
+    free(rows); free(coding); free(ctxs); free(ft); return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || !strcmp(argv[1],"guard")) return cmd_guard();
+    if (!strcmp(argv[1],"session-start")) return cmd_session_start();
+    if (!strcmp(argv[1],"audit")) return cmd_audit(argc-2, argv+2);
+    if (!strcmp(argv[1],"pause") || !strcmp(argv[1],"resume")) return cmd_pause_resume(!strcmp(argv[1],"pause"), argc>=3 && !strcmp(argv[2],"--json"));
+    if (!strcmp(argv[1],"status")) {
+        int tail = 10; bool aj = false, aa = false;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i],"--tail") && i+1<argc) tail = atoi(argv[++i]);
+            else if (!strcmp(argv[i],"--json")) aj = true;
+            else if (!strcmp(argv[i],"--agent")) aa = true;
+        }
+        return cmd_status(tail, aj, aa);
+    }
+    fprintf(stderr, "agy-tune: unknown subcommand '%s'\n", argv[1]);
+    return 2;
 }

@@ -1,7 +1,7 @@
 {
   "name": "agy-tune",
-  "version": "1.1.1",
-  "description": "Antigravity performance & token optimizer: anti-context-bloat rules, ~4.5ms zero-fork native C/Python read_file guard with pause/status, and built-in environment diagnostics.",
+  "version": "1.2.0",
+  "description": "Antigravity performance & token optimizer: low-token rules (CLI + Desktop), unified ~2ms native C99 engine (read_file guard, SessionStart snapshot, incremental transcript audit, status/pause/resume), and environment diagnostics.",
   "keywords": [
     "antigravity",
     "google-antigravity",

@@ -32,30 +32,32 @@ In real-world `agy` CLI and Antigravity Desktop sessions, five compounding bottl
 flowchart LR
   User["User / Agent Session"] --> Rules["rules/AGENTS.md\n(Soft Prevention)"]
   User --> Hook["hooks.json -> direct exec\n(Hard PreToolUse Guard)"]
-  Hook --> Native["bin/context-guard\n(Native C99, ~2.2ms)"]
+  Hook --> Native["bin/context-guard\n(Unified Native C99, ~2ms)"]
   Hook -. fallback .-> Py["scripts/run-guard.sh -> context_guard.py\n(Stdlib Python 3)"]
-  User --> Start["hooks.json -> session_start.py\n(SessionStart Snapshot <=1.2 KB)"]
+  User --> Start["hooks.json -> bin/context-guard session-start\n(Native C Snapshot <=800 B, ~2.6ms)"]
   User --> Skill["skills/agy-tune/SKILL.md\n(Audit, Bench & Ledger Workflow)"]
   Skill --> Doctor["scripts/doctor.py\n(MCP / Prefix / Floors / Hooks)"]
-  Skill --> Audit["scripts/audit_context_bloat.py\n(Streaming Transcript Audit)"]
+  Skill --> Audit["bin/context-guard audit\n(Incremental Native Audit, ~2.7ms)"]
   Skill --> Bench["scripts/bench.py + control.py\n(Interleaved A/B + Ledger)"]
 ```
 
 - **Soft Layer (`rules/AGENTS.md`)**: Guides the model to locate symbols with `rg -n` / `git ls-files` first and read 150–200 line slices. In A/B testing, the rule layer alone eliminates nearly all violations proactively.
 - **Hard Guard (`hooks.json` + `bin/context-guard` / `run-guard.sh`)**: `hooks.json` directly `exec`s `./bin/context-guard` inside Antigravity's outer `sh -c` (saving an extra `/bin/sh` fork; falling back seamlessly to `run-guard.sh` -> stdlib Python 3). Enforces a 250-line cap, a 32 KB byte cap on both unbounded and ranged reads (honoring `EndLine`-only slices and `ByteOffset` pagination), `StartLine <= EndLine` validation, structured `Next:` handoff hints (with opt-in `AGY_CONTEXT_GUARD_OUTLINE=1` UTF-8-safe `ast-grep outline` on deny), a session-isolated 60-second unchanged duplicate-range read guard protected by non-blocking `flock`, a `<0.05 ms` `paused` sentinel, long-context image read circuit-breaking (`AGY_CONTEXT_GUARD_IMAGE_KB=400`), and exception-only 256 KB rotating `events.jsonl` telemetry. In default `clamp` mode (`AGY_CONTEXT_GUARD_MODE=clamp`), safe oversized line requests are rewritten in-place to 200-line slices via Antigravity's native `overwrite` contract.
-- **SessionStart Snapshot (`scripts/session_start.py`)**: Resolves `workspacePaths` per Antigravity's `SessionStart` hook contract, reads `.git/HEAD` directly (`<0.1 ms`, zero fork) plus bounded tracked-only `git status`, prioritizes `manifests:` before `tree:`, and stays under 1.2 KB with fail-open `{}` semantics under restricted Desktop `PATH`s.
-- **Zero-Dependency Portability & Control Plane**: `skills/agy-tune/scripts/run.py` self-locates plugin scripts (and falls back to `$AGY_HOME/config/plugins/agy-tune` in standalone skill mode). `scripts/control.py` resolves `$AGY_CONTEXT_GUARD_DATA_DIR` -> `$PLUGIN_DATA` -> `$AGY_HOME/antigravity-cli/plugin_data/agy-tune` -> `$TMPDIR/agy-tune-data-<uid>` so CLI/Skill `status`/`pause`/`resume`/`ledger` stay synchronized with live hooks.
-- **Self-Audit, Floors & Interleaved A/B (`doctor.py` + `audit_context_bloat.py` + `bench.py`)**: Computes practical floor headroom (per-dimension, no cross-offsetting), streams `transcript.jsonl` with `mtime` pre-filtering and corrupted-line tolerance, and runs `control -> candidate -> control` interleaved A/B benchmarks with mandatory correctness gates and experiment ledger plateau detection.
+- **SessionStart Snapshot (`bin/context-guard session-start` / `scripts/session_start.py`)**: Resolves `workspacePaths` per Antigravity's `SessionStart` hook contract, reads `.git/HEAD` directly (`<0.1 ms`, zero fork) and scans manifests + top-level tree natively in `~2.6 ms` (folding dated `YYYY-MM-DD_*` archive directories), staying under `800 B` with fail-open `{}` semantics under restricted Desktop `PATH`s.
+- **Zero-Dependency Portability & Control Plane**: `skills/agy-tune/scripts/run.py` and `scripts/cli.js` dispatch `status`/`pause`/`resume`/`audit` directly to `bin/context-guard` (`os.execv`, zero Python startup) and fall back seamlessly to stdlib Python 3 when no C compiler is present.
+- **Self-Audit, Floors & Interleaved A/B (`doctor.py` + `bin/context-guard audit` + `bench.py`)**: Computes practical floor headroom (per-dimension, no cross-offsetting), audits transcripts in `~2.7 ms` via binary `mtime/size` incremental caching (`.agy-tune-audit-cache.bin`), and runs `control -> candidate -> control` interleaved A/B benchmarks with mandatory correctness gates and experiment ledger plateau detection.
 
-## 3. Sanitized Benchmark Summary (macOS arm64, `agy 1.5.14`)
+## 3. Sanitized Benchmark Summary (macOS arm64)
 
-| Metric | Before | After `agy-tune` | Delta |
+| Metric | Before (v1.1.1) | After (v1.2.0) | Delta |
 | :--- | :--- | :--- | :--- |
 | Multi-file exploration peak context (A/B same prompt) | 79.9k tokens | **44.2k tokens** | **-44.8%** |
-| Multi-file exploration new input / cache read | 82.0k / 277.0k | **44.2k / 102.8k** | **-46.1% / -62.9%** |
-| Hook latency on 50 KB minified file (20 runs) | 288.1 ms (Python) | **7.2 ms (Native C)** | **-97.5% (39.8x faster)** |
-| Hook latency on small slice p95 (20 runs) | 333.7 ms (Python) | **99.1 ms (Native C)** | **-70.3%** |
-| Idle fake-disabled MCP child processes per session | 1 per `agy` process | **0** | **-100%** |
+| End-to-end local workflow (`session-start` + `status` + `audit`, 99 MB logs) | 749.3 ms | **7.5 ms** | **99.7x faster** |
+| Transcript bloat audit (408 sessions / 98.7 MB, warm) | 613.1 ms (Python) | **2.7 ms (Native C)** | **228.7x faster** |
+| SessionStart hook snapshot | 109.3 ms (Python) | **2.6 ms (Native C)** | **42.0x faster** |
+| PreToolUse guard (Python fallback vs Native C) | 27.5 ms | **2.1 ms** | **13.2x faster** |
+| `rules/AGENTS.md` / `SKILL.md` static prefix | 1,674 B / 3,059 B | **1,075 B / 1,620 B** | **-35.8% / -47.0%** |
+| Total codebase size (`scripts/` + `skills/` + `rules/` + `tests/`) | 4,480 lines | **2,143 lines** | **-52.2%** |
 
 ## 4. MECE Ecosystem Synergy (`argo-search` / `local-seek` + `agy-tune` + `rtk`)
 
