@@ -117,4 +117,14 @@ case "$OUT_STOP" in
   *) echo "smoke FAIL: hooks.json stop-compact default off failed: $OUT_STOP" >&2; exit 1 ;;
 esac
 
-echo "agy-tune smoke: OK (native + fallback + hooks.json PreToolUse/cmd-guard/SessionStart/Stop + pause/resume/status under restricted PATH)"
+HOOK_POST_COMPACT=$(python3 -c 'import json; d=json.load(open("'"$ROOT_DIR"'/hooks.json")); print(d["agy-tune-post-compact"]["PreInvocation"][0]["command"])')
+OUT_PC=$(cd "$ROOT_DIR" && env -i PATH="$RESTRICTED_PATH" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/cmd-data" sh -c "$HOOK_POST_COMPACT" <<'EOF'
+{"conversationId":"smoke-sess","invocationNum":1}
+EOF
+)
+case "$OUT_PC" in
+  '{}') ;;
+  *) echo "smoke FAIL: hooks.json post-compact mid-turn skip failed: $OUT_PC" >&2; exit 1 ;;
+esac
+
+echo "agy-tune smoke: OK (native + fallback + hooks.json PreToolUse/cmd-guard/SessionStart/Stop/PreInvocation + pause/resume/status under restricted PATH)"

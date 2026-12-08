@@ -48,5 +48,15 @@
         "timeout": 5
       }
     ]
+  },
+  "agy-tune-post-compact": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard post-compact || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/auto_compact.py --post-compact; done; printf '{}\\n'; }",
+        "timeout": 3
+      }
+    ]
   }
 }

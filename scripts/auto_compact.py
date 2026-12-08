@@ -37,9 +37,15 @@ DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "2
 DEFAULT_MIN_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MIN_IDLE_SEC", "900"))
 DEFAULT_MAX_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MAX_IDLE_SEC", "3600"))
 COMPACT_TIMEOUT_SEC = int(os.environ.get("AGY_COMPACT_TIMEOUT_SEC", "240"))
+RETRY_COOLDOWN_SEC = int(os.environ.get("AGY_COMPACT_RETRY_COOLDOWN_SEC", "300"))
 
 ARCHIVED_PBTXT_RE = re.compile(r"\barchived\s*:\s*true\b", re.IGNORECASE)
 TAIL_BYTES = 65536
+PRE_CKPT_SCAN_BYTES = 262144
+MAX_RESTORE_FILES = 5
+EDIT_TOOLS = frozenset({"edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
+READ_TOOLS = frozenset({"read_file", "view_file"})
+SAFE_STOP_REASONS = frozenset({"NO_TOOL_CALL", "TERMINAL_STEP_TYPE"})
 
 
 def _state_dir() -> Path:
@@ -301,21 +307,222 @@ def _save_state(state_file: Path, state: dict) -> None:
     tmp.replace(state_file)
 
 
-def _append_compact_event(sdir: Path, cid: str, tokens: int, status: str) -> None:
+def _append_compact_event(sdir: Path, cid: str, tokens: int, status: str, action: str = "compact") -> None:
     try:
         sdir.mkdir(parents=True, exist_ok=True)
         rec = {
             "ts": int(time.time()),
-            "action": "compact",
+            "action": action,
             "file": cid[:12],
             "start": tokens,
             "end": 0,
-            "reason": f"auto-compact {status} ({tokens // 1000}k tok)",
+            "reason": f"{action} {status}" if action != "compact" else f"auto-compact {status} ({tokens // 1000}k tok)",
         }
         with (sdir / "events.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def _safe_cid(cid: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:64]
+
+
+def _unquote_path(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    while len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1].strip()
+    return s
+
+
+def _read_git_branch(cwd: str) -> str:
+    if not cwd:
+        return ""
+    cur = Path(cwd)
+    for _ in range(4):
+        head = cur / ".git" / "HEAD"
+        if head.is_file():
+            try:
+                txt = head.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return ""
+            if txt.startswith("ref: refs/heads/"):
+                return txt[len("ref: refs/heads/"):]
+            if txt.startswith("ref: "):
+                return txt[5:]
+            return txt[:7] if len(txt) >= 7 else txt
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ""
+
+
+def _extract_pre_compact_files(transcript_path: Path, ckpt_byte_end: int, limit: int = MAX_RESTORE_FILES) -> list[tuple[str, str]]:
+    """Scan up to PRE_CKPT_SCAN_BYTES before a CHECKPOINT and return recent existing (kind, path) pairs."""
+    start_off = max(0, ckpt_byte_end - PRE_CKPT_SCAN_BYTES)
+    try:
+        with transcript_path.open("rb") as fh:
+            fh.seek(start_off)
+            chunk = fh.read(ckpt_byte_end - start_off).decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if start_off > 0 and lines:
+        lines = lines[1:]
+
+    order: list[str] = []
+    kinds: dict[str, str] = {}
+    for line in reversed(lines):
+        if "\"PLANNER_RESPONSE\"" not in line or "\"tool_calls\"" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        tcs = obj.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in reversed(tcs):
+            if not isinstance(tc, dict):
+                continue
+            name = str(tc.get("name") or "")
+            if name in EDIT_TOOLS:
+                kind = "edit"
+            elif name in READ_TOOLS:
+                kind = "read"
+            else:
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            path = ""
+            for key in ("Path", "path", "AbsolutePath", "TargetFile"):
+                if key in args:
+                    path = _unquote_path(args[key])
+                    if path:
+                        break
+            if not path or not path.startswith("/") or not os.path.isfile(path):
+                continue
+            if path in kinds:
+                if kind == "edit":
+                    kinds[path] = "edit"
+                continue
+            if len(order) < limit:
+                order.append(path)
+                kinds[path] = kind
+        if len(order) >= limit and all(kinds[p] == "edit" for p in order):
+            break
+    return [(kinds[p], p) for p in order]
+
+
+def handle_post_compact(gemini_dir: Path, app_data_dir: str) -> int:
+    """One-shot PreInvocation workspace restore after a CHECKPOINT (zero cost on normal turns)."""
+    if os.environ.get("AGY_POST_COMPACT_DISABLE") == "1" or (_state_dir() / "paused").exists():
+        print("{}")
+        return 0
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        print("{}")
+        return 0
+
+    inv = payload.get("invocationNum")
+    if inv is not None and int(inv) != 0:
+        print("{}")
+        return 0
+
+    cid = str(payload.get("conversationId") or payload.get("session_id") or "")
+    if not cid:
+        print("{}")
+        return 0
+
+    tp = gemini_dir / app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tp.is_file():
+        print("{}")
+        return 0
+
+    try:
+        with tp.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            off = max(0, size - TAIL_BYTES)
+            fh.seek(off)
+            raw_tail = fh.read()
+    except OSError:
+        print("{}")
+        return 0
+
+    ckpt_step = 0
+    ckpt_byte_end = off
+    pos = len(raw_tail)
+    while pos > 0:
+        while pos > 0 and raw_tail[pos - 1] in (10, 13):
+            pos -= 1
+        if pos == 0:
+            break
+        nl = raw_tail.rfind(b"\n", 0, pos)
+        start = nl + 1 if nl >= 0 else 0
+        if off > 0 and start == 0:
+            break
+        line_bytes = raw_tail[start:pos]
+        if b"\"CHECKPOINT\"" in line_bytes:
+            try:
+                obj = json.loads(line_bytes.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                obj = None
+            if isinstance(obj, dict) and obj.get("type") == "CHECKPOINT":
+                step_val = int(obj.get("step_index") or 0)
+                ckpt_step = step_val if step_val > 0 else (off + start + 1)
+                ckpt_byte_end = off + start
+                break
+        pos = start
+
+    if ckpt_step <= 0:
+        print("{}")
+        return 0
+
+    sdir = _state_dir()
+    step_file = sdir / f"restore-{_safe_cid(cid)}.step"
+    try:
+        if step_file.is_file() and int(step_file.read_text(encoding="utf-8").strip() or "0") >= ckpt_step:
+            print("{}")
+            return 0
+    except (OSError, ValueError):
+        pass
+
+    files = _extract_pre_compact_files(tp, ckpt_byte_end)
+    ws_paths = payload.get("workspacePaths") or payload.get("workspace_paths") or []
+    cwd = str(ws_paths[0]) if isinstance(ws_paths, list) and ws_paths else str(payload.get("cwd") or "")
+    branch = _read_git_branch(cwd)
+
+    try:
+        sdir.mkdir(parents=True, exist_ok=True)
+        step_file.write_text(f"{ckpt_step}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    if not files and not branch:
+        print("{}")
+        return 0
+
+    parts = ["[agy-tune post-compact]"]
+    if branch:
+        parts.append(f"branch={branch}")
+    if files:
+        parts.append("pre-compact files: " + ", ".join(f"[{k}] {p}" for k, p in files))
+    parts.append("Do not re-run completed side-effectful commands; read transcript.jsonl by line slice if earlier detail is needed.")
+    msg = " | ".join(parts)
+    if len(msg) > 700:
+        msg = msg[:697] + "..."
+
+    _append_compact_event(sdir, cid, ckpt_step, f"restored {len(files)} files", action="post_compact")
+    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}], "terminationBehavior": ""}, ensure_ascii=False))
+    return 0
 
 
 def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str) -> int:
@@ -327,6 +534,14 @@ def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str)
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
     except Exception:
+        print("{}")
+        return 0
+
+    if payload.get("fullyIdle") is False or payload.get("continuationActive") is True:
+        print("{}")
+        return 0
+    term_reason = str(payload.get("terminationReason") or "").strip()
+    if term_reason and term_reason not in SAFE_STOP_REASONS:
         print("{}")
         return 0
 
@@ -359,6 +574,7 @@ def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str)
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Antigravity native high-context / idle auto-compaction")
     parser.add_argument("--stop-hook", action="store_true", help="Run as Antigravity Stop hook")
+    parser.add_argument("--post-compact", action="store_true", help="Run as Antigravity PreInvocation post-compact workspace restore hook")
     parser.add_argument("--conversation", help="Target a specific conversation ID")
     parser.add_argument("--dry-run", action="store_true", help="Report eligible conversations without compacting")
     parser.add_argument("--verbose", action="store_true", help="Log skip reasons")
@@ -374,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
     gemini_dir = args.gemini_dir.expanduser()
     if args.stop_hook:
         return handle_stop_hook(args.immediate_tokens, gemini_dir, args.app_data_dir)
+    if args.post_compact:
+        return handle_post_compact(gemini_dir, args.app_data_dir)
 
     app_root = gemini_dir / args.app_data_dir
     summary_db = app_root / "conversation_summaries.db"
@@ -416,10 +634,16 @@ def main(argv: list[str] | None = None) -> int:
         for cand in candidates:
             cid = cand["conversationId"]
             prev = compacted_map.get(cid)
-            if prev and prev.get("stepCount") == cand["stepCount"]:
-                if args.verbose and not args.as_json:
-                    _log(f"skip {cid[:12]} ({cand['title']!r}): already attempted at step {cand['stepCount']}")
-                continue
+            if prev:
+                prev_status = prev.get("status")
+                if prev_status == "ok" and prev.get("stepCount") == cand["stepCount"]:
+                    if args.verbose and not args.as_json:
+                        _log(f"skip {cid[:12]} ({cand['title']!r}): already compacted at step {cand['stepCount']}")
+                    continue
+                if prev_status != "ok" and (time.time() - float(prev.get("attemptedAt") or 0)) < RETRY_COOLDOWN_SEC:
+                    if args.verbose and not args.as_json:
+                        _log(f"skip {cid[:12]} ({cand['title']!r}): retry cooldown after {prev_status}")
+                    continue
 
             if args.dry_run:
                 results.append({"conversationId": cid, "title": cand["title"], "usedTokens": cand["usedTokens"], "idleSec": round(cand["idleSec"], 1), "stepCount": cand["stepCount"], "status": "dry_run"})

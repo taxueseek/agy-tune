@@ -1,4 +1,4 @@
-/* agy-tune unified native C99 engine: guard | cmd-guard | stop-compact | session-start | audit | status | pause | resume */
+/* agy-tune unified native C99 engine: guard | cmd-guard | stop-compact | post-compact | session-start | audit | status | pause | resume */
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 #include <ctype.h>
@@ -168,6 +168,13 @@ static bool jval_long(const char *v, long *o) {
     if (*v == '"') { char t[48]; if (!parse_jstr(v, t, sizeof(t))) return false; char *e=NULL; long n=strtol(t,&e,10); if (e==t||*e) return false; *o=n; return true; }
     if (*v != '-' && !isdigit((unsigned char)*v)) return false;
     char *e = NULL; long n = strtol(v, &e, 10); if (e == v) return false; *o = n; return true;
+}
+static bool jval_bool(const char *v, bool *o) {
+    if (!v) return false;
+    v = skip_ws(v);
+    if (!strncmp(v, "true", 4) && (!v[4] || strchr(",}] \t\r\n", v[4]))) { *o = true; return true; }
+    if (!strncmp(v, "false", 5) && (!v[5] || strchr(",}] \t\r\n", v[5]))) { *o = false; return true; }
+    return false;
 }
 
 /* ==== 1. PRETOOLUSE CONTEXT-GUARD ==== */
@@ -496,7 +503,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     char sd[4096], sent[4128], lp[4160]; get_state_dir(sd, sizeof(sd), false);
     join_path(sent, sizeof(sent), sd, "paused"); join_path(lp, sizeof(lp), sd, "events.jsonl");
     bool paused = (access(sent, F_OK) == 0);
-    int cc = 0, cd = 0, cu = 0, ccd = 0, cca = 0, ccp = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
+    int cc = 0, cd = 0, cu = 0, ccd = 0, cca = 0, ccp = 0, cpc = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
     FILE *f = fopen(lp, "r");
     if (f) {
         char ln[2048];
@@ -505,6 +512,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
             jval_str(jobj_get(ln, "action"), act, sizeof(act));
             if (!strcmp(act,"clamp")) cc++; else if (!strcmp(act,"deny")) cd++; else if (!strcmp(act,"dedup")) cu++;
             else if (!strcmp(act,"cmd_deny")) ccd++; else if (!strcmp(act,"cmd_ask")) cca++; else if (!strcmp(act,"compact")) ccp++;
+            else if (!strcmp(act,"post_compact")) cpc++;
             else continue;
             jval_str(jobj_get(ln, "file"), fn, sizeof(fn)); jval_long(jobj_get(ln, "start"), &s); jval_long(jobj_get(ln, "end"), &e); jval_long(jobj_get(ln, "ts"), &ts);
             EvRec *r = &ring[rcnt++ % rcap]; r->ts = ts; r->s = s; r->e = e; snprintf(r->act, 16, "%s", act); snprintf(r->file, 128, "%s", fn);
@@ -516,7 +524,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
     long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0), ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
     if (aa) {
-        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"cmd_deny\":%d,\"cmd_ask\":%d,\"compact\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu, ccd, cca, ccp);
+        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"cmd_deny\":%d,\"cmd_ask\":%d,\"compact\":%d,\"post_compact\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu, ccd, cca, ccp, cpc);
         int st = shown > 5 ? shown - 5 : 0;
         for (int i = st; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"action\":\"%s\",\"file\":\"", i>st?",":"", r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"range\":\"%ld-%ld\"}", r->s, r->e); }
         puts("]}"); return 0;
@@ -524,15 +532,16 @@ static int cmd_status(int tail, bool aj, bool aa) {
     if (aj) {
         printf("{\"state\":\"%s\",\"paused\":%s,\"runtime\":\"native-c\",\"state_dir\":\"", paused?"paused":"active", paused?"true":"false");
         fprint_jstr(stdout, sd, 4096);
-        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s,\"cmd_guard\":%s,\"auto_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d},\"recent_events\":[",
+        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
                mode, ml, mb, ds, ik, env_truthy("AGY_CONTEXT_GUARD_OUTLINE")?"true":"false",
                env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", env_truthy("AGY_AUTO_COMPACT")?"true":"false",
-               cc, cd, cu, ccd, cca, ccp);
+               env_truthy("AGY_POST_COMPACT_DISABLE")?"false":"true",
+               cc, cd, cu, ccd, cca, ccp, cpc);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"ts\":%lld,\"action\":\"%s\",\"file\":\"", i?",":"", r->ts, r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"start\":%ld,\"end\":%ld}", r->s, r->e); }
         puts("]}"); return 0;
     }
-    printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d, cmd_deny=%d, cmd_ask=%d, compact=%d\n",
-           paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu, ccd, cca, ccp);
+    printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d, cmd_deny=%d, cmd_ask=%d, compact=%d, post_compact=%d\n",
+           paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu, ccd, cca, ccp, cpc);
     if (shown) {
         printf("  Recent (%d):\n", shown);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; time_t tt=(time_t)r->ts; struct tm t; localtime_r(&tt,&t); printf("    [%02d:%02d:%02d] %s %s (%ld-%ld)\n", t.tm_hour, t.tm_min, t.tm_sec, r->act, r->file, r->s, r->e); }
@@ -1069,11 +1078,18 @@ static int cmd_stop_compact(const char *argv0) {
 
     char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);
     if (!rlen) { puts("{}"); if (raw != sbuf) free(raw); return 0; }
-    char cid[128] = "", last_in[256] = "";
+    char cid[128] = "", last_in[256] = "", term_rsn[64] = "";
+    bool fully_idle = true, cont_active = false;
     jval_str(jobj_get(raw, "conversationId"), cid, sizeof(cid));
     jval_str(jobj_get(raw, "lastUserInput"), last_in, sizeof(last_in));
+    jval_str(jobj_get(raw, "terminationReason"), term_rsn, sizeof(term_rsn));
+    jval_bool(jobj_get(raw, "fullyIdle"), &fully_idle);
+    jval_bool(jobj_get(raw, "continuationActive"), &cont_active);
     if (raw != sbuf) free(raw);
-    if (!cid[0]) { puts("{}"); return 0; }
+    if (!cid[0] || !fully_idle || cont_active) { puts("{}"); return 0; }
+    if (term_rsn[0] && strcmp(term_rsn, "NO_TOOL_CALL") && strcmp(term_rsn, "TERMINAL_STEP_TYPE")) {
+        puts("{}"); return 0;
+    }
 
     const char *li = skip_ws(last_in);
     if (!strncasecmp(li, "/compact", 8) && (li[8] == '\0' || isspace((unsigned char)li[8]))) {
@@ -1164,10 +1180,209 @@ static int cmd_stop_compact(const char *argv0) {
     return 0;
 }
 
+/* ==== 7. ONE-SHOT PREINVOCATION POST-COMPACT WORKSPACE RESTORE (~1.5ms) ==== */
+static void sanitize_cid(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap && j < 64; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[j++] = (isalnum(c) || c == '_' || c == '.' || c == '-') ? (char)c : '_';
+    }
+    dst[j] = '\0';
+}
+
+static void unquote_inplace(char *s) {
+    size_t len = strlen(s);
+    while (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
+        memmove(s, s + 1, len - 2);
+        len -= 2;
+        s[len] = '\0';
+    }
+}
+
+static int cmd_post_compact(void) {
+    if (env_truthy("AGY_POST_COMPACT_DISABLE")) { puts("{}"); return 0; }
+    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
+    if (access(sent, F_OK) == 0) { puts("{}"); return 0; }
+
+    char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);
+    if (!rlen) { puts("{}"); if (raw != sbuf) free(raw); return 0; }
+
+    long inv_num = 0;
+    if (jval_long(jobj_get(raw, "invocationNum"), &inv_num) && inv_num != 0) {
+        if (raw != sbuf) free(raw);
+        puts("{}"); return 0;
+    }
+
+    char cid[128] = "", cwd[4096] = "";
+    const char *cv = jobj_get(raw, "conversationId"); if (!cv) cv = jobj_get(raw, "session_id");
+    jval_str(cv, cid, sizeof(cid));
+    const char *ws = jobj_get(raw, "workspacePaths"); if (!ws) ws = jobj_get(raw, "workspace_paths");
+    if (ws && *ws == '[') jval_str(skip_ws(ws + 1), cwd, sizeof(cwd));
+    if (!cwd[0]) jval_str(jobj_get(raw, "cwd"), cwd, sizeof(cwd));
+    if (raw != sbuf) free(raw);
+    if (!cid[0]) { puts("{}"); return 0; }
+
+    const char *gh = getenv("AGY_HOME");
+    if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
+    const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
+    if (!app || !*app) app = "antigravity-cli";
+    char gdir[4096], tp[4200];
+    if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
+    else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
+    snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
+
+    FILE *f = fopen(tp, "rb");
+    if (!f) { puts("{}"); return 0; }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    long off = fsz > 65536 ? fsz - 65536 : 0;
+    fseek(f, off, SEEK_SET);
+    size_t want = (size_t)(fsz - off);
+    char *buf = malloc(want + 1);
+    if (!buf) { fclose(f); puts("{}"); return 0; }
+    size_t got = fread(buf, 1, want, f);
+    buf[got] = '\0';
+
+    long ckpt_step = 0, ckpt_byte_end = off;
+    char *end = buf + got;
+    while (end > buf) {
+        while (end > buf && (end[-1] == '\n' || end[-1] == '\r')) end--;
+        if (end == buf) break;
+        char *start = end;
+        while (start > buf && start[-1] != '\n') start--;
+        if (off > 0 && start == buf) break;
+        char saved = *end; *end = '\0';
+        if (strstr(start, "\"CHECKPOINT\"")) {
+            char tbuf[32] = "";
+            if (jval_str(jobj_get(start, "type"), tbuf, sizeof(tbuf)) && !strcmp(tbuf, "CHECKPOINT")) {
+                long sv = 0;
+                if (jval_long(jobj_get(start, "step_index"), &sv) && sv > 0) ckpt_step = sv;
+                else ckpt_step = off + (long)(start - buf) + 1;
+                ckpt_byte_end = off + (long)(start - buf);
+                *end = saved;
+                break;
+            }
+        }
+        *end = saved;
+        end = start;
+    }
+    free(buf);
+    if (ckpt_step <= 0) { fclose(f); puts("{}"); return 0; }
+
+    char scid[80], sfile[4224];
+    sanitize_cid(cid, scid, sizeof(scid));
+    snprintf(sfile, sizeof(sfile), "%s/restore-%s.step", sd, scid);
+    FILE *sf = fopen(sfile, "r");
+    if (sf) {
+        long prev_step = 0;
+        if (fscanf(sf, "%ld", &prev_step) == 1 && prev_step >= ckpt_step) {
+            fclose(sf); fclose(f); puts("{}"); return 0;
+        }
+        fclose(sf);
+    }
+
+    /* Scan up to 256 KB before CHECKPOINT for recent existing edited/read files */
+    long scan_start = ckpt_byte_end > 262144 ? ckpt_byte_end - 262144 : 0;
+    size_t scan_want = (size_t)(ckpt_byte_end - scan_start);
+    char rpaths[5][512]; bool redit[5] = {false}; int rcnt = 0;
+    if (scan_want > 0) {
+        char *sdata = malloc(scan_want + 1);
+        if (sdata) {
+            fseek(f, scan_start, SEEK_SET);
+            size_t sgot = fread(sdata, 1, scan_want, f);
+            sdata[sgot] = '\0';
+            char *se = sdata + sgot;
+            while (se > sdata) {
+                while (se > sdata && (se[-1] == '\n' || se[-1] == '\r')) se--;
+                if (se == sdata) break;
+                char *ss = se;
+                while (ss > sdata && ss[-1] != '\n') ss--;
+                if (scan_start > 0 && ss == sdata) break;
+                char saved = *se; *se = '\0';
+                if (strstr(ss, "\"PLANNER_RESPONSE\"") && strstr(ss, "\"tool_calls\"")) {
+                    const char *tcs = strstr(ss, "\"tool_calls\":");
+                    if (tcs) {
+                        tcs = skip_ws(tcs + 13);
+                        if (*tcs == '[') {
+                            /* Collect this turn's tool calls in forward order then iterate reversed */
+                            const char *items[32]; int nitems = 0;
+                            const char *p = skip_ws(tcs + 1);
+                            while (*p && *p != ']' && nitems < 32) {
+                                if (*p == '{') items[nitems++] = p;
+                                p = skip_jval(p); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+                            }
+                            for (int i = nitems - 1; i >= 0; i--) {
+                                char tnm[48] = "", fp[512] = "";
+                                jval_str(jobj_get(items[i], "name"), tnm, sizeof(tnm));
+                                bool is_edit = (!strcmp(tnm,"edit_file") || !strcmp(tnm,"write_file") || !strcmp(tnm,"replace_file_content") || !strcmp(tnm,"multi_replace_file_content") || !strcmp(tnm,"write_to_file"));
+                                bool is_read = (!strcmp(tnm,"read_file") || !strcmp(tnm,"view_file"));
+                                if (!is_edit && !is_read) continue;
+                                const char *ag = jobj_get(items[i], "args");
+                                if (!ag || *ag != '{') continue;
+                                const char *pks[] = {"Path","path","AbsolutePath","TargetFile",NULL};
+                                for (int k = 0; pks[k] && !fp[0]; k++) jval_str(jobj_get(ag, pks[k]), fp, sizeof(fp));
+                                unquote_inplace(fp);
+                                if (fp[0] != '/') continue;
+                                struct stat fst;
+                                if (stat(fp, &fst) != 0 || !S_ISREG(fst.st_mode)) continue;
+                                int idx = -1;
+                                for (int j = 0; j < rcnt; j++) if (!strcmp(rpaths[j], fp)) { idx = j; break; }
+                                if (idx >= 0) { if (is_edit) redit[idx] = true; }
+                                else if (rcnt < 5) { snprintf(rpaths[rcnt], 512, "%s", fp); redit[rcnt] = is_edit; rcnt++; }
+                            }
+                        }
+                    }
+                }
+                *se = saved;
+                se = ss;
+                if (rcnt >= 5) {
+                    bool all_edit = true;
+                    for (int j = 0; j < 5; j++) if (!redit[j]) { all_edit = false; break; }
+                    if (all_edit) break;
+                }
+            }
+            free(sdata);
+        }
+    }
+    fclose(f);
+
+    char br[128] = "";
+    if (cwd[0]) read_git_branch(cwd, br, sizeof(br));
+
+    /* Persist one-shot step marker */
+    get_state_dir(sd, sizeof(sd), true);
+    sf = fopen(sfile, "w");
+    if (sf) { fprintf(sf, "%ld\n", ckpt_step); fclose(sf); }
+
+    if (rcnt == 0 && !br[0]) { puts("{}"); return 0; }
+
+    char msg[720]; int pos = snprintf(msg, sizeof(msg), "[agy-tune post-compact]");
+    if (br[0]) pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | branch=%s", br);
+    if (rcnt > 0) {
+        pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | pre-compact files: ");
+        for (int i = 0; i < rcnt && pos < (int)sizeof(msg) - 160; i++) {
+            pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, "%s[%s] %s", i ? ", " : "", redit[i] ? "edit" : "read", rpaths[i]);
+        }
+    }
+    pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | Do not re-run completed side-effectful commands; read transcript.jsonl by line slice if earlier detail is needed.");
+    if (pos > 700) { strcpy(msg + 697, "..."); }
+
+    char cid12[16], rsn[64];
+    snprintf(cid12, sizeof(cid12), "%.12s", cid);
+    snprintf(rsn, sizeof(rsn), "post_compact restored %d files", rcnt);
+    append_event("post_compact", cid12, ckpt_step, 0, rsn);
+
+    printf("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"");
+    fprint_jstr(stdout, msg, 700);
+    puts("\"}}],\"terminationBehavior\":\"\"}");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !strcmp(argv[1],"guard")) return cmd_guard();
     if (!strcmp(argv[1],"cmd-guard")) return cmd_shell_guard();
     if (!strcmp(argv[1],"stop-compact")) return cmd_stop_compact(argv[0]);
+    if (!strcmp(argv[1],"post-compact")) return cmd_post_compact();
     if (!strcmp(argv[1],"session-start")) return cmd_session_start();
     if (!strcmp(argv[1],"audit")) return cmd_audit(argc-2, argv+2);
     if (!strcmp(argv[1],"pause") || !strcmp(argv[1],"resume")) return cmd_pause_resume(!strcmp(argv[1],"pause"), argc>=3 && !strcmp(argv[2],"--json"));

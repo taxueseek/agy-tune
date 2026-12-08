@@ -266,6 +266,113 @@ class AutoCompactTests(unittest.TestCase):
                 self.assertEqual(out, {})
                 out2 = call_hook(cmd, json.dumps({"conversationId": "c1", "lastUserInput": "/compact"}), {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_AUTO_COMPACT": "1"})
                 self.assertEqual(out2, {})
+                for gated in (
+                    {"conversationId": "c1", "lastUserInput": "done", "fullyIdle": False},
+                    {"conversationId": "c1", "lastUserInput": "done", "continuationActive": True},
+                    {"conversationId": "c1", "lastUserInput": "done", "terminationReason": "ERROR"},
+                    {"conversationId": "c1", "lastUserInput": "done", "terminationReason": "USER_CANCELED"},
+                ):
+                    self.assertEqual(call_hook(cmd, json.dumps(gated), {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_AUTO_COMPACT": "1"}), {})
+
+    def test_retry_cooldown_after_error(self) -> None:
+        import datetime, time
+        now = datetime.datetime.now(datetime.timezone.utc)
+        idle_20m = (now - datetime.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome = self._make_store(root / ".gemini", [
+                {"id": "ok-done", "tokens": 190000, "mod": idle_20m, "steps": 10},
+                {"id": "err-recent", "tokens": 190000, "mod": idle_20m, "steps": 10},
+                {"id": "err-expired", "tokens": 190000, "mod": idle_20m, "steps": 10},
+            ])
+            sdir = root / "state"
+            sdir.mkdir()
+            now_ts = int(time.time())
+            (sdir / "compact_state.json").write_text(json.dumps({
+                "version": 1,
+                "compacted": {
+                    "ok-done": {"stepCount": 10, "attemptedAt": now_ts - 600, "status": "ok"},
+                    "err-recent": {"stepCount": 10, "attemptedAt": now_ts - 30, "status": "error"},
+                    "err-expired": {"stepCount": 10, "attemptedAt": now_ts - 400, "status": "error"},
+                },
+            }), encoding="utf-8")
+            env = {**os.environ, "AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+            p = subprocess.run(
+                [sys.executable, str(SCRIPTS / "auto_compact.py"), "--gemini-dir", str(ghome), "--dry-run", "--json"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            ids = {r["conversationId"] for r in json.loads(p.stdout)["results"]}
+            self.assertEqual(ids, {"err-expired"})
+
+    def test_post_compact_workspace_restore_parity(self) -> None:
+        targets = [[sys.executable, str(SCRIPTS / "auto_compact.py"), "--post-compact"]]
+        if NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK):
+            targets.append([str(NATIVE_BIN), "post-compact"])
+        for cmd in targets:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                (ws / ".git").mkdir(parents=True)
+                (ws / ".git" / "HEAD").write_text("ref: refs/heads/feat/compact-restore\n", encoding="utf-8")
+                f_edit = ws / "app.py"
+                f_read = ws / "readme.md"
+                f_gone = ws / "deleted.tmp"
+                f_edit.write_text("print(1)\n", encoding="utf-8")
+                f_read.write_text("# hi\n", encoding="utf-8")
+
+                ghome = root / ".gemini"
+                ldir = ghome / "antigravity-cli" / "brain" / "sess-pc" / ".system_generated" / "logs"
+                ldir.mkdir(parents=True)
+                tp = ldir / "transcript.jsonl"
+                entries = [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                        {"name": "read_file", "args": {"Path": f'"{f_edit}"'}},
+                        {"name": "read_file", "args": {"Path": str(f_gone)}},
+                    ]},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": f'"{f_edit}"'}},
+                        {"name": "read_file", "args": {"Path": str(f_read)}},
+                    ]},
+                ]
+                tp.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+                sdir = root / "state"
+                env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir), "AGY_HOME": str(ghome)}
+                payload0 = json.dumps({"conversationId": "sess-pc", "invocationNum": 0, "workspacePaths": [str(ws)]})
+                payload1 = json.dumps({"conversationId": "sess-pc", "invocationNum": 1, "workspacePaths": [str(ws)]})
+
+                # No checkpoint yet -> zero injection
+                self.assertEqual(call_hook(cmd, payload0, env), {})
+
+                # Append CHECKPOINT at step 10
+                with tp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"step_index": 10, "type": "CHECKPOINT", "content": "summary"}) + "\n")
+
+                # Mid-turn invocationNum != 0 -> zero injection
+                self.assertEqual(call_hook(cmd, payload1, env), {})
+
+                # Disable env var -> zero injection
+                self.assertEqual(call_hook(cmd, payload0, {**env, "AGY_POST_COMPACT_DISABLE": "1"}), {})
+
+                # First turn after CHECKPOINT -> one-shot workspace restore
+                out = call_hook(cmd, payload0, env)
+                self.assertIn("injectSteps", out)
+                msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("[agy-tune post-compact]", msg)
+                self.assertIn("branch=feat/compact-restore", msg)
+                self.assertIn(f"[edit] {f_edit}", msg)
+                self.assertIn(f"[read] {f_read}", msg)
+                self.assertNotIn(str(f_gone), msg)
+
+                # Same CHECKPOINT -> idempotent, zero injection
+                self.assertEqual(call_hook(cmd, payload0, env), {})
+
+                # New CHECKPOINT at step 25 -> restores again once
+                with tp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"step_index": 25, "type": "CHECKPOINT", "content": "summary 2"}) + "\n")
+                out2 = call_hook(cmd, payload0, env)
+                self.assertIn("injectSteps", out2)
+                self.assertEqual(call_hook(cmd, payload0, env), {})
 
 if __name__ == "__main__":
     unittest.main()

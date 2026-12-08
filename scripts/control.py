@@ -91,7 +91,7 @@ def _py_status_pause_resume(cmd: str, tail: int, aj: bool, aa: bool) -> int:
         if ex: sent.unlink(missing_ok=True)
         print(json.dumps({"status": "active", "was_paused": ex, "sentinel": str(sent)}) if aj else f"agy-tune: context-guard {'resumed' if ex else 'already active'}.")
         return 0
-    counts, evs = {"clamp": 0, "deny": 0, "dedup": 0, "cmd_deny": 0, "cmd_ask": 0, "compact": 0}, []
+    counts, evs = {"clamp": 0, "deny": 0, "dedup": 0, "cmd_deny": 0, "cmd_ask": 0, "compact": 0, "post_compact": 0}, []
     lp = sd / "events.jsonl"
     if lp.is_file():
         for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines():
