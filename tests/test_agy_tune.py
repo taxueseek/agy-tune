@@ -374,5 +374,18 @@ class AutoCompactTests(unittest.TestCase):
                 self.assertIn("injectSteps", out2)
                 self.assertEqual(call_hook(cmd, payload0, env), {})
 
+    def test_package_manifest_completeness(self) -> None:
+        import re
+        pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        plug = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["version"], plug["version"])
+        files = set(pkg["files"])
+        hooks_txt = (ROOT / "hooks.json").read_text(encoding="utf-8")
+        for rel in re.findall(r"\./(scripts/[A-Za-z0-9_.-]+)", hooks_txt):
+            self.assertIn(rel, files, f"{rel} referenced in hooks.json is missing from package.json files")
+        for required in ("scripts/cmd_guard.py", "scripts/auto_compact.py", "scripts/context_guard.c"):
+            self.assertIn(required, files)
+            self.assertTrue((ROOT / required).is_file())
+
 if __name__ == "__main__":
     unittest.main()
