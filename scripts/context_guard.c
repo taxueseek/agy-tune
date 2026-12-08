@@ -667,14 +667,41 @@ static int cmp_rctx(const void *a, const void *b) { long x=((const SessRow*)a)->
 static int cmp_rdat(const void *a, const void *b) { int c=strcmp(((const SessRow*)a)->date,((const SessRow*)b)->date); return c?c:strcmp(((const SessRow*)a)->conv_id,((const SessRow*)b)->conv_id); }
 static int cmp_rcid(const void *a, const void *b) { return strcmp(((const SessRow*)a)->conv_id, ((const SessRow*)b)->conv_id); }
 
+static void resolve_since_date(const char *raw, char *out, size_t cap) {
+    if (!raw || !*raw) { snprintf(out, cap, "2026-01-01"); return; }
+    time_t now = time(NULL);
+    long days = -1;
+    if (!strcasecmp(raw, "today")) days = 0;
+    else if (!strcasecmp(raw, "yesterday")) days = 1;
+    else {
+        char *ep = NULL;
+        long n = strtol(raw, &ep, 10);
+        if (ep > raw && n >= 0 && ep[0] && !ep[1]) {
+            if (ep[0] == 'd' || ep[0] == 'D') days = n;
+            else if (ep[0] == 'w' || ep[0] == 'W') days = n * 7;
+        }
+    }
+    if (days >= 0) {
+        time_t t = now - (time_t)days * 86400;
+        struct tm tm_v;
+        if (localtime_r(&t, &tm_v)) {
+            strftime(out, cap, "%Y-%m-%d", &tm_v);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", raw);
+}
+
 static int cmd_audit(int argc, char **argv) {
-    const char *since = "2026-01-01"; int top = 8; bool aj = false, aa = false;
+    const char *since_raw = "2026-01-01"; int top = 8; bool aj = false, aa = false;
     for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i],"--since") && i+1<argc) since = argv[++i];
+        if (!strcmp(argv[i],"--since") && i+1<argc) since_raw = argv[++i];
         else if (!strcmp(argv[i],"--top") && i+1<argc) top = atoi(argv[++i]);
         else if (!strcmp(argv[i],"--json")) aj = true;
         else if (!strcmp(argv[i],"--agent")) aa = true;
     }
+    char since[32];
+    resolve_since_date(since_raw, since, sizeof(since));
     const char *gh = getenv("AGY_HOME"), *hm = getenv("HOME"); char bdir[4096], cfile[4160];
     if (gh && *gh) snprintf(bdir, sizeof(bdir), "%s/antigravity-cli/brain", gh);
     else snprintf(bdir, sizeof(bdir), "%s/.gemini/antigravity-cli/brain", hm ? hm : "");

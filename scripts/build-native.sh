@@ -15,6 +15,13 @@ if ! command -v "$CC_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
-"$CC_BIN" -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/context_guard.c" -o "$OUT_BIN"
+if "$CC_BIN" -O3 -flto -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/context_guard.c" -o "$OUT_BIN" 2>/dev/null; then
+  :
+else
+  "$CC_BIN" -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/context_guard.c" -o "$OUT_BIN"
+fi
+if command -v strip >/dev/null 2>&1; then
+  strip -x "$OUT_BIN" 2>/dev/null || strip "$OUT_BIN" 2>/dev/null || true
+fi
 chmod 755 "$OUT_BIN"
 echo "agy-tune: built native guard at $OUT_BIN"

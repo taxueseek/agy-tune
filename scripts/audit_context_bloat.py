@@ -2,13 +2,24 @@
 """Audit Antigravity CLI transcripts for context bloat (native C fast-path + Python fallback)."""
 from __future__ import annotations
 import argparse, glob, json, os, re, sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 NATIVE_BIN = Path(__file__).resolve().parent.parent / "bin" / "context-guard"
 BIN_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"}
 IMG_EXTS = {".png",".jpg",".jpeg",".webp",".gif",".bmp"}
 TRACKED = ("read_file", "run_command", "edit_file", "write_file", "grep_search")
+
+def resolve_since(raw: str) -> str:
+    s = (raw or "2026-01-01").strip()
+    low = s.lower()
+    if low == "today": return datetime.now().strftime("%Y-%m-%d")
+    if low == "yesterday": return (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    m = re.fullmatch(r"(\d+)([dw])", low)
+    if m:
+        days = int(m.group(1)) * (7 if m.group(2) == "w" else 1)
+        return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    return s
 
 def _to_int(v) -> int | None:
     if isinstance(v, bool) or v is None: return None
@@ -107,16 +118,17 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json")
     ap.add_argument("--agent", action="store_true", dest="as_agent")
     a = ap.parse_args()
+    since = resolve_since(a.since)
     gh = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
     rows = [r for fp in sorted(glob.glob(str(gh / "antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl")))
-            if (r := analyze_transcript(fp, a.since)) and r["date"] >= a.since]
+            if (r := analyze_transcript(fp, since)) and r["date"] >= since]
     cod = [r for r in rows if r["has_edit"]]
     ctxs = sorted(r["first_edit_ctx"] for r in cod)
     ft = sorted(r["first_turn_ctx"] for r in rows if r["first_turn_ctx"] > 0)
     clm, den = sum(r["guard_clamps"] for r in rows), sum(r["guard_denies"] for r in rows)
     sin, sca, sout = sum(r["input_tokens"] for r in rows), sum(r["cache_read_tokens"] for r in rows), sum(r["output_tokens"] for r in rows)
     summary = {
-        "since": a.since, "total_sessions": len(rows), "coding_sessions": len(cod),
+        "since": since, "total_sessions": len(rows), "coding_sessions": len(cod),
         "first_turn_ctx_median": ft[len(ft)//2] if ft else 0,
         "first_edit_ctx_avg": int(sum(ctxs)/len(ctxs)) if ctxs else 0,
         "first_edit_ctx_median": ctxs[len(ctxs)//2] if ctxs else 0,
@@ -135,7 +147,7 @@ def main() -> int:
     if a.as_agent or a.as_json:
         print(json.dumps(summary, ensure_ascii=False, separators=(",", ":") if a.as_agent else None, indent=None if a.as_agent else 2))
     else:
-        print(f"Since {a.since}: total={len(rows)}, coding={len(cod)}, first_edit_med={summary['first_edit_ctx_median']/1000:.1f}k, clamps={clm}, denies={den}")
+        print(f"Since {since}: total={len(rows)}, coding={len(cod)}, first_edit_med={summary['first_edit_ctx_median']/1000:.1f}k, clamps={clm}, denies={den}")
     return 0
 
 if __name__ == "__main__":

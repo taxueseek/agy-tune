@@ -99,35 +99,59 @@ class FullPipelineTests(unittest.TestCase):
             root = Path(td); ghome = root / ".gemini"; ws = root / "workspace"
             (ghome / "config").mkdir(parents=True); (ghome / "skills/demo").mkdir(parents=True)
             (ghome / "config/skills/demo").mkdir(parents=True); (ghome / "antigravity-cli/crashes").mkdir(parents=True)
+            (ghome / "antigravity-cli/log").mkdir(parents=True)
+            (ghome / "config/plugins/off-plug/skills/hidden").mkdir(parents=True)
+            (ghome / "config/plugins/off-plug/skills/hidden/SKILL.md").write_text("---\nname: hidden\ndescription: disabled plugin skill\n---\n")
+            (ghome / "config/config.json").write_text(json.dumps({
+                "plugins": {"off-plug": {"enabled": False}},
+                "sidecars": {"off-plug/zombie": {"schemaVersion": 1}},
+            }))
             (ghome / "config/mcp_config.json").write_text(json.dumps({"mcpServers": {"idle": {"command": "python3", "disabled": True}}}))
-            (ghome / "config/hooks.json").write_text('{"x":{"PreToolUse":[{"hooks":[{"command":"if false; then true; else printf \'{\\"decision\\":\\"ask\\"}\'; fi"}]}]}}')
+            (ghome / "config/hooks.json").write_text('{"x":{"PreToolUse":[{"hooks":[{"command":"if false; then true; else printf \'{\\"decision\\":\\"ask\\"}\'; fi"}]}],"PostToolUse":[{"matcher":"*","hooks":[{"command":"printf \'{}\'"}]}]}}')
             sm = "---\nname: demo\ndescription: demo skill\n---\nbody\n"
             (ghome / "skills/demo/SKILL.md").write_text(sm); (ghome / "config/skills/demo/SKILL.md").write_text(sm)
             for i in range(6): (ghome / "antigravity-cli/crashes" / f"c_{i}.log").write_bytes(b"")
+            for i in range(35): (ghome / "antigravity-cli/log" / f"cli-{i:03d}.log").write_text("x\n")
             p = subprocess.run([sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--json"],
-                               capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome)})
-            cats = {f["category"] for f in json.loads(p.stdout)["findings"]}
+                               capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(root / ".agents")})
+            doc = json.loads(p.stdout)
+            cats = {f["category"] for f in doc["findings"]}
             self.assertTrue({"mcp", "skills", "hooks", "state"}.issubset(cats))
+            # Disabled plugin skill must not be counted
+            self.assertEqual(doc["prefix"]["unique_skills"], 1)
+            self.assertEqual(doc["state"]["orphaned_sidecars"], ["off-plug/zombie"])
+            self.assertTrue(any("PostToolUse" in f["message"] for f in doc["findings"]))
+            # Safe clean removes 0-byte crashes and keeps latest 30 logs
+            cp = subprocess.run([sys.executable, str(SCRIPTS / "doctor.py"), "--clean-safe", "--json"],
+                                capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome)})
+            cres = json.loads(cp.stdout)
+            self.assertEqual(cres["removed_empty_crashes"], 6)
+            self.assertEqual(cres["removed_old_logs"], 5)
 
     def test_audit_native_and_python_parity(self) -> None:
+        from datetime import datetime, timedelta
         with tempfile.TemporaryDirectory() as td:
             ghome = Path(td) / ".gemini"
             ldir = ghome / "antigravity-cli/brain/abcd1234/.system_generated/logs"
             ldir.mkdir(parents=True)
+            today_iso = datetime.now().strftime("%Y-%m-%d")
             lines = [
-                {"type": "SYSTEM_MESSAGE", "created_at": "2026-11-20T10:00:00Z", "content": "Reminder: work efficiently."},
-                {"type": "PLANNER_RESPONSE", "created_at": "2026-11-20T10:00:05Z", "input_tokens": 20000, "cache_read_tokens": 60000,
+                {"type": "SYSTEM_MESSAGE", "created_at": f"{today_iso}T10:00:00Z", "content": "Reminder: work efficiently."},
+                {"type": "PLANNER_RESPONSE", "created_at": f"{today_iso}T10:00:05Z", "input_tokens": 20000, "cache_read_tokens": 60000,
                  "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/x.py", "StartLine": 1, "EndLine": 400}}, {"name": "edit_file", "args": {"Path": "/tmp/x.py"}}]},
             ]
             (ldir / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+            expected_7d = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
             for env_extra in ({}, {"AGY_FORCE_PYTHON": "1"}):
-                p = subprocess.run([sys.executable, str(SCRIPTS / "audit_context_bloat.py"), "--since", "2026-11-01", "--json"],
-                                   capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome), **env_extra})
-                s = json.loads(p.stdout)
-                self.assertEqual(s["coding_sessions"], 1)
-                self.assertEqual(s["first_edit_ctx_median"], 80000)
-                self.assertEqual(s["oversized_gt250_slices"], 1)
-                self.assertEqual(s["work_efficiently_reminders"], 1)
+                for since_arg, exp_since in (("2026-01-01", "2026-01-01"), ("7d", expected_7d), ("today", today_iso)):
+                    p = subprocess.run([sys.executable, str(SCRIPTS / "audit_context_bloat.py"), "--since", since_arg, "--json"],
+                                       capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome), **env_extra})
+                    s = json.loads(p.stdout)
+                    self.assertEqual(s["since"], exp_since)
+                    self.assertEqual(s["coding_sessions"], 1)
+                    self.assertEqual(s["first_edit_ctx_median"], 80000)
+                    self.assertEqual(s["oversized_gt250_slices"], 1)
+                    self.assertEqual(s["work_efficiently_reminders"], 1)
 
     def test_control_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as td:

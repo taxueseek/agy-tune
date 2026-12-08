@@ -45,11 +45,24 @@ def check_mcp(ghome: Path) -> list[dict]:
                               f"Move '{nm}' to mcp_config.disabled.json and remove from {rel}.", ms=300, risk="SAFE_REVERSIBLE"))
     return out
 
-def check_prefix(ghome: Path, ahome: Path, ws: Path | None) -> tuple[dict, list[dict]]:
+def _load_disabled_plugins(ghome: Path) -> tuple[set[str], list[str]]:
+    cfg = ghome / "config/config.json"
+    if not cfg.is_file(): return set(), []
+    try: data = json.loads(cfg.read_text(encoding="utf-8", errors="ignore"))
+    except Exception: return set(), []
+    if not isinstance(data, dict): return set(), []
+    plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else {}
+    disabled = {k for k, v in plugins.items() if isinstance(v, dict) and v.get("enabled") is False}
+    sidecars = data.get("sidecars") if isinstance(data.get("sidecars"), dict) else {}
+    orphans = [k for k in sidecars if k.split("/", 1)[0] in disabled]
+    return disabled, orphans
+
+def check_prefix(ghome: Path, ahome: Path, ws: Path | None, disabled_plugins: set[str] | None = None) -> tuple[dict, list[dict]]:
+    dis = disabled_plugins or set()
     findings, seen_r, rbytes, rtok = [], set(), 0, 0
     rpaths = [Path.home() / "AGENTS.md", ghome / "GEMINI.md"]
     if ws: rpaths += [ws / "AGENTS.md", ws / "GEMINI.md"]
-    rpaths += [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/rules/*.md")))]
+    rpaths += [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/rules/*.md"))) if Path(p).parent.parent.name not in dis]
     for rp in rpaths:
         if not rp.is_file(): continue
         real = os.path.realpath(rp)
@@ -61,7 +74,7 @@ def check_prefix(ghome: Path, ahome: Path, ws: Path | None) -> tuple[dict, list[
     sroots = ([("workspace:.agents/skills", ws / ".agents/skills")] if ws else []) + [
         ("global:~/.agents/skills", ahome / "skills"), ("global:~/.gemini/skills", ghome / "skills"),
         ("global:~/.gemini/config/skills", ghome / "config/skills"), ("cli:~/.gemini/antigravity-cli/skills", ghome / "antigravity-cli/skills"),
-    ] + [(f"plugin:{Path(p).parent.name}", Path(p)) for p in sorted(glob.glob(str(ghome / "config/plugins/*/skills")))]
+    ] + [(f"plugin:{Path(p).parent.name}", Path(p)) for p in sorted(glob.glob(str(ghome / "config/plugins/*/skills"))) if Path(p).parent.name not in dis]
 
     seen_n: dict[str, tuple[str, str]] = {}
     dups, items, rcounts = [], [], {}
@@ -92,7 +105,8 @@ def check_prefix(ghome: Path, ahome: Path, ws: Path | None) -> tuple[dict, list[
     if sdups: findings.append(_f("MEDIUM", "skills", f"Found {len(sdups)} redundant symlink duplicate(s).", "Move redundant symlinks to .trash/.", tok=sum(d["tokens"] for d in sdups), risk="SAFE_REVERSIBLE"))
     if cdups: findings.append(_f("MEDIUM", "skills", f"Found {len(cdups)} skill name collision(s).", "Inspect colliding paths and archive unused copies.", tok=sum(d["tokens"] for d in cdups)))
     if stok > 15000 or len(items) > 80:
-        findings.append(_f("HIGH", "skills", f"Skill frontmatter totals ~{stok} tok/turn across {len(items)} skills.", "Archive low-frequency skills or shorten descriptions.", tok=max(0, stok - 5000)))
+        trunc = " (exceeds typical context budget; Antigravity may silently drop skills)" if (stok > 25000 or len(items) > 150) else ""
+        findings.append(_f("HIGH", "skills", f"Skill frontmatter totals ~{stok} tok/turn across {len(items)} skills{trunc}.", "Archive low-frequency skills or shorten descriptions.", tok=max(0, stok - 5000)))
     elif stok > 5000:
         findings.append(_f("MEDIUM", "skills", f"Skill frontmatter consumes ~{stok} tok/turn across {len(items)} skills.", "Disable unused plugins or archive low-frequency skills.", tok=stok - 3000))
     if heavy:
@@ -101,36 +115,63 @@ def check_prefix(ghome: Path, ahome: Path, ws: Path | None) -> tuple[dict, list[
             "skill_roots": rcounts, "duplicate_skills": dups, "heavy_desc_count": len(heavy),
             "top_heavy_skills": sorted(items, key=lambda x: x["tokens"], reverse=True)[:5]}, findings
 
-def check_hooks(ghome: Path, proot: Path) -> list[dict]:
+def check_hooks(ghome: Path, proot: Path, disabled_plugins: set[str] | None = None) -> list[dict]:
+    dis = disabled_plugins or set()
     findings, nbin, csrc = [], proot / "bin/context-guard", proot / "scripts/context_guard.c"
     if not (nbin.is_file() and os.access(nbin, os.X_OK)):
         findings.append(_f("INFO", "hooks", "agy-tune running in Python fallback mode (~28ms).", f"Run '{proot}/scripts/build-native.sh'.", ms=50, risk="SAFE_REVERSIBLE"))
     elif csrc.is_file() and nbin.stat().st_mtime < csrc.stat().st_mtime:
         findings.append(_f("MEDIUM", "hooks", "bin/context-guard is older than scripts/context_guard.c.", f"Rebuild: '{proot}/scripts/build-native.sh'.", risk="SAFE_REVERSIBLE"))
     ask_fb, wilds = False, []
-    for hf in [ghome / "config/hooks.json"] + [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/hooks.json")))]:
+    hfiles = [ghome / "config/hooks.json"] + [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/hooks.json"))) if Path(p).parent.name not in dis]
+    for hf in hfiles:
         if not hf.is_file(): continue
         try: hd = json.loads(hf.read_text(encoding="utf-8", errors="ignore"))
         except Exception: continue
         if not isinstance(hd, dict): continue
         for gn, grp in hd.items():
             if not isinstance(grp, dict) or grp.get("enabled") is False: continue
-            for ent in grp.get("PreToolUse") or []:
-                if not isinstance(ent, dict): continue
-                if str(ent.get("matcher") or "").strip() in ("", "*", ".*"): wilds.append(f"{hf.parent.name}/{gn}")
-                for h in ent.get("hooks") or []:
-                    cmd = str(h.get("command") or "") if isinstance(h, dict) else ""
-                    if '{"decision":"ask"}' in cmd and "else" in cmd: ask_fb = True
+            for ev in ("PreToolUse", "PostToolUse"):
+                for ent in grp.get(ev) or []:
+                    if not isinstance(ent, dict): continue
+                    if str(ent.get("matcher") or "").strip() in ("", "*", ".*"): wilds.append(f"{hf.parent.name}/{gn}:{ev}")
+                    for h in ent.get("hooks") or []:
+                        cmd = str(h.get("command") or "") if isinstance(h, dict) else ""
+                        if '{"decision":"ask"}' in cmd and "else" in cmd: ask_fb = True
     if ask_fb: findings.append(_f("MEDIUM", "hooks", 'Global hooks.json falls back to {"decision":"ask"}.', "Change fallback branch to '{}'.", risk="SAFE_REVERSIBLE"))
-    if wilds: findings.append(_f("INFO", "hooks", f"Wildcard PreToolUse matcher in {', '.join(wilds)}.", "Narrow matcher to specific tool names.", ms=20 * len(wilds)))
+    if wilds: findings.append(_f("INFO", "hooks", f"Wildcard tool matcher in {', '.join(wilds)}.", "Narrow matcher to specific tool names.", ms=10 * len(wilds)))
     return findings
 
-def check_state(ghome: Path) -> tuple[dict, list[dict]]:
+def check_state(ghome: Path, orphaned_sidecars: list[str] | None = None) -> tuple[dict, list[dict]]:
     cdir, ldir = ghome / "antigravity-cli/crashes", ghome / "antigravity-cli/log"
     zc = sum(1 for p in (cdir.glob("*.log") if cdir.is_dir() else []) if p.is_file() and p.stat().st_size == 0)
-    lc = len(list(ldir.glob("cli-*.log"))) if ldir.is_dir() else 0
-    fs = [_f("INFO", "state", f"{zc} empty (0-byte) crash logs.", "find ~/.gemini/antigravity-cli/crashes -name '*.log' -size 0 -delete", risk="SAFE_REVERSIBLE")] if zc >= 5 else []
-    return {"zero_byte_crashes": zc, "log_files": lc}, fs
+    lfiles = sorted((p for p in (ldir.glob("cli-*.log") if ldir.is_dir() else []) if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    lc, lbytes = len(lfiles), sum(p.stat().st_size for p in lfiles)
+    fs = []
+    if zc >= 5:
+        fs.append(_f("INFO", "state", f"{zc} empty (0-byte) crash logs.", "Run 'agy-tune doctor --clean-safe' or delete 0-byte crash logs.", risk="SAFE_REVERSIBLE"))
+    if lc >= 100 or lbytes >= 10 * 1024 * 1024:
+        fs.append(_f("INFO", "state", f"{lc} CLI logs ({lbytes / (1024 * 1024):.1f} MB) in antigravity-cli/log.", "Run 'agy-tune doctor --clean-safe' to keep latest 30 logs.", risk="SAFE_REVERSIBLE"))
+    if orphaned_sidecars:
+        fs.append(_f("INFO", "state", f"{len(orphaned_sidecars)} orphaned sidecar entry(ies) for disabled plugin(s): {', '.join(orphaned_sidecars)}.", "Remove disabled plugin entries from config/config.json sidecars.", risk="SAFE_REVERSIBLE"))
+    return {"zero_byte_crashes": zc, "log_files": lc, "log_bytes": lbytes, "orphaned_sidecars": orphaned_sidecars or []}, fs
+
+def clean_safe_state(ghome: Path, keep_logs: int = 30) -> dict:
+    cdir, ldir = ghome / "antigravity-cli/crashes", ghome / "antigravity-cli/log"
+    rm_crashes = rm_logs = freed_bytes = 0
+    if cdir.is_dir():
+        for p in list(cdir.glob("*.log")):
+            try:
+                if p.is_file() and p.stat().st_size == 0:
+                    p.unlink(); rm_crashes += 1
+            except OSError: pass
+    if ldir.is_dir():
+        lfiles = sorted((p for p in ldir.glob("cli-*.log") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in lfiles[keep_logs:]:
+            try:
+                sz = p.stat().st_size; p.unlink(); rm_logs += 1; freed_bytes += sz
+            except OSError: pass
+    return {"removed_empty_crashes": rm_crashes, "removed_old_logs": rm_logs, "freed_bytes": freed_bytes}
 
 def compute_floors(ps: dict, mf: list[dict], hf: list[dict]) -> dict:
     def _e(c: int, fl: int) -> dict:
@@ -146,6 +187,7 @@ def compute_floors(ps: dict, mf: list[dict], hf: list[dict]) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Diagnose Antigravity performance & token bloat.")
     ap.add_argument("--workspace", default=os.getcwd())
+    ap.add_argument("--clean-safe", action="store_true", help="Safely delete 0-byte crash logs and old CLI logs (keep latest 30).")
     ap.add_argument("--json", action="store_true", dest="aj")
     ap.add_argument("--agent", action="store_true", dest="aa")
     a = ap.parse_args()
@@ -154,10 +196,17 @@ def main() -> int:
     ws = Path(a.workspace).resolve() if a.workspace else None
     proot = Path(__file__).resolve().parent.parent
 
+    if a.clean_safe:
+        res = clean_safe_state(gh)
+        if a.aj or a.aa: print(json.dumps(res, ensure_ascii=False))
+        else: print(f"AGY Tune Safe Clean: removed {res['removed_empty_crashes']} empty crash logs, {res['removed_old_logs']} old CLI logs (freed {res['freed_bytes'] / (1024 * 1024):.2f} MB).")
+        return 0
+
+    dis, orphans = _load_disabled_plugins(gh)
     mf = check_mcp(gh)
-    ps, pf = check_prefix(gh, ah, ws)
-    hf = check_hooks(gh, proot)
-    ss, sf = check_state(gh)
+    ps, pf = check_prefix(gh, ah, ws, dis)
+    hf = check_hooks(gh, proot, dis)
+    ss, sf = check_state(gh, orphans)
     findings = sorted(mf + pf + hf + sf, key=lambda f: (SEV_RANK.get(f["severity"], 9), -f["impact_tokens_est"], -f["impact_ms_est"]))
     floors = compute_floors(ps, mf, hf)
 
