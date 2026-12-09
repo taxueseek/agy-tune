@@ -18,6 +18,6 @@ Standalone mode: suggest `npx -y agy-tune install` to activate the native C engi
 
 ## Workflow
 1. **Baseline (Read-Only)**: Run `doctor --workspace "$PWD"`, `audit --since <7d> --top 10`, and `ledger show`. Stop if `at_practical_floor` with no HIGH/MEDIUM findings or `[PLATEAU]`.
-2. **Classify (MECE)**: Static prefix bloat (`AGENTS.md`, duplicate/heavy `SKILL.md`), zombie MCPs (`"disabled": true`), hook latency (native C vs fallback, wildcard `*`), state hygiene (0-byte `crashes/*.log`).
+2. **Classify (MECE)**: Static prefix bloat (`AGENTS.md`, duplicate/heavy `SKILL.md`), prompt anti-patterns (boosters, verification rituals, reasoning scaffolds, mandatory sub-agent delegation, bloated rules), zombie MCPs (`"disabled": true`), hook latency (native C vs fallback, wildcard `*`), state hygiene (0-byte `crashes/*.log`).
 3. **Propose Reversible Plans**: Present Plan A (Surgical: quarantine fake-disabled MCPs, build native C) and Plan B (+ Prefix: archive duplicate/heavy skills to `.trash/`) with rollback commands; confirm before mutating outside scope.
 4. **Apply One Lever & Log**: Back up `~/.gemini/` edits to `*.bak-<YYYYMMDD>`, verify via `doctor`/`audit`/`bench`, then log `ledger add --lever <name> --verdict <keep|reject> --delta-tokens <n> --reason "<evidence>"`.

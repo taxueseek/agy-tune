@@ -6,6 +6,27 @@ from pathlib import Path
 
 SEV_RANK = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
 HEAVY_TOK, FLOOR_RULES, FLOOR_SKILLS, FLOOR_HOOK_MS, FLOOR_MCP = 120, 400, 1500, 5, 0
+RULE_BLOAT_TOK, BOOSTER_THRESHOLD = 1500, 6
+
+_FENCE_RE = re.compile(r"```.*?```", re.S)
+_BOOSTER_RE = re.compile(
+    r"\b(?:IMPORTANT|MUST|CRITICAL|MANDATORY|ALWAYS|NEVER)\b|绝对禁止|必须严格|务必|切记"
+)
+_RITUAL_RE = re.compile(
+    r"double[- ]check your work|always verify twice|re-?read after every edit|"
+    r"check every tool call|每次改完必须重新检查|务必再次核对|每步都必须复查",
+    re.I,
+)
+_SCAFFOLD_RE = re.compile(
+    r"<(?:brainstorm|thinking|scratchpad)>|think step[- ]by[- ]step|"
+    r"write out your reasoning|先在标签里思考|输出你的思考过程",
+    re.I,
+)
+_MANDATE_SUB_RE = re.compile(
+    r"always delegate .{0,40}sub[- ]?agent|must use a sub[- ]?agent|"
+    r"必须派子代理|强制委派给子代理",
+    re.I,
+)
 
 def est_tokens(text: str) -> int:
     cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
@@ -57,9 +78,9 @@ def _load_disabled_plugins(ghome: Path) -> tuple[set[str], list[str]]:
     orphans = [k for k in sidecars if k.split("/", 1)[0] in disabled]
     return disabled, orphans
 
-def check_prefix(ghome: Path, ahome: Path, ws: Path | None, disabled_plugins: set[str] | None = None) -> tuple[dict, list[dict]]:
+def check_prefix(ghome: Path, ahome: Path, ws: Path | None, disabled_plugins: set[str] | None = None) -> tuple[dict, list[dict], list[tuple[Path, str]]]:
     dis = disabled_plugins or set()
-    findings, seen_r, rbytes, rtok = [], set(), 0, 0
+    findings, seen_r, rbytes, rtok, rtexts = [], set(), 0, 0, []
     rpaths = [Path.home() / "AGENTS.md", ghome / "GEMINI.md"]
     if ws: rpaths += [ws / "AGENTS.md", ws / "GEMINI.md"]
     rpaths += [Path(p) for p in sorted(glob.glob(str(ghome / "config/plugins/*/rules/*.md"))) if Path(p).parent.parent.name not in dis]
@@ -70,6 +91,7 @@ def check_prefix(ghome: Path, ahome: Path, ws: Path | None, disabled_plugins: se
         seen_r.add(real)
         txt = rp.read_text(encoding="utf-8", errors="ignore")
         rbytes += len(txt.encode("utf-8")); rtok += est_tokens(txt)
+        rtexts.append((rp, txt))
 
     sroots = ([("workspace:.agents/skills", ws / ".agents/skills")] if ws else []) + [
         ("global:~/.agents/skills", ahome / "skills"), ("global:~/.gemini/skills", ghome / "skills"),
@@ -113,7 +135,50 @@ def check_prefix(ghome: Path, ahome: Path, ws: Path | None, disabled_plugins: se
         findings.append(_f("INFO", "skills", f"{len(heavy)} skill(s) exceed {HEAVY_TOK} tok in description.", "Trim verbose SKILL.md descriptions.", tok=sum(x["tokens"] - 80 for x in heavy)))
     return {"rules_bytes": rbytes, "rules_tokens_est": rtok, "unique_skills": len(items), "skills_tokens_est": stok,
             "skill_roots": rcounts, "duplicate_skills": dups, "heavy_desc_count": len(heavy),
-            "top_heavy_skills": sorted(items, key=lambda x: x["tokens"], reverse=True)[:5]}, findings
+            "top_heavy_skills": sorted(items, key=lambda x: x["tokens"], reverse=True)[:5]}, findings, rtexts
+
+def check_unhobble(rule_texts: list[tuple[Path, str]]) -> tuple[dict, list[dict]]:
+    """Audit active rule files for frontier-model harness anti-patterns (zero-LLM)."""
+    findings: list[dict] = []
+    totals = {"boosters": 0, "verification_rituals": 0, "reasoning_scaffolds": 0, "mandatory_delegation": 0, "bloated_rules": 0}
+    files_flagged: list[dict] = []
+    for rp, raw in rule_texts:
+        stripped = _FENCE_RE.sub("", raw)
+        tok = est_tokens(raw)
+        b_hits = len(_BOOSTER_RE.findall(stripped))
+        r_hits = len(_RITUAL_RE.findall(stripped))
+        s_hits = len(_SCAFFOLD_RE.findall(stripped))
+        d_hits = len(_MANDATE_SUB_RE.findall(stripped))
+        totals["boosters"] += b_hits
+        totals["verification_rituals"] += r_hits
+        totals["reasoning_scaffolds"] += s_hits
+        totals["mandatory_delegation"] += d_hits
+        lbl = rp.name if rp.parent == Path.home() else f"{rp.parent.name}/{rp.name}"
+        file_hits = {}
+        if b_hits >= BOOSTER_THRESHOLD:
+            file_hits["boosters"] = b_hits
+            findings.append(_f("INFO", "prompt", f"Rule '{lbl}' has {b_hits} effort boosters (MUST/IMPORTANT/务必); uncalibrated signal (~11% cost tax).",
+                               f"Trim shouting in {rp}; rely on model effort setting and state when/why a rule applies.", risk="REVIEW"))
+        if r_hits:
+            file_hits["verification_rituals"] = r_hits
+            findings.append(_f("MEDIUM", "prompt", f"Rule '{lbl}' contains {r_hits} verification ritual(s) (e.g. double-check/re-read every edit; ~23% cost tax).",
+                               f"Remove ritual in {rp}; rely on explicit completion criteria / final checks.", risk="REVIEW"))
+        if s_hits:
+            file_hits["reasoning_scaffolds"] = s_hits
+            findings.append(_f("MEDIUM", "prompt", f"Rule '{lbl}' contains {s_hits} reasoning scaffold(s) (<brainstorm>/step-by-step).",
+                               f"Remove scripted reasoning in {rp}; frontier models use native interleaved thinking.", risk="REVIEW"))
+        if d_hits:
+            file_hits["mandatory_delegation"] = d_hits
+            findings.append(_f("MEDIUM", "prompt", f"Rule '{lbl}' mandates sub-agent delegation ({d_hits} hit(s); ~55% cost tax).",
+                               f"In {rp}, offer sub-agents as optional rather than mandatory.", risk="REVIEW"))
+        if tok > RULE_BLOAT_TOK:
+            totals["bloated_rules"] += 1
+            file_hits["tokens_est"] = tok
+            findings.append(_f("MEDIUM", "prompt", f"Rule '{lbl}' is ~{tok} tok (>{RULE_BLOAT_TOK} tok); dense fixed rules hobble frontier models.",
+                               f"Trim outdated process rules in {rp}; keep goal, rationale, and hard boundaries.", tok=tok - RULE_BLOAT_TOK, risk="REVIEW"))
+        if file_hits:
+            files_flagged.append({"path": str(rp), **file_hits})
+    return {"files_scanned": len(rule_texts), "totals": totals, "flagged_files": files_flagged}, findings
 
 def check_hooks(ghome: Path, proot: Path, disabled_plugins: set[str] | None = None) -> list[dict]:
     dis = disabled_plugins or set()
@@ -204,28 +269,32 @@ def main() -> int:
 
     dis, orphans = _load_disabled_plugins(gh)
     mf = check_mcp(gh)
-    ps, pf = check_prefix(gh, ah, ws, dis)
+    ps, pf, rtexts = check_prefix(gh, ah, ws, dis)
+    us, uf = check_unhobble(rtexts)
     hf = check_hooks(gh, proot, dis)
     ss, sf = check_state(gh, orphans)
-    findings = sorted(mf + pf + hf + sf, key=lambda f: (SEV_RANK.get(f["severity"], 9), -f["impact_tokens_est"], -f["impact_ms_est"]))
+    findings = sorted(mf + pf + uf + hf + sf, key=lambda f: (SEV_RANK.get(f["severity"], 9), -f["impact_tokens_est"], -f["impact_ms_est"]))
     floors = compute_floors(ps, mf, hf)
 
     if a.aa:
         print(json.dumps({"metrics": {"rules_tokens_est": ps["rules_tokens_est"], "skills_tokens_est": ps["skills_tokens_est"],
             "unique_skills": ps["unique_skills"], "duplicate_skills": len(ps["duplicate_skills"]),
-            "heavy_desc_count": ps["heavy_desc_count"], "zero_byte_crashes": ss["zero_byte_crashes"]},
+            "heavy_desc_count": ps["heavy_desc_count"], "zero_byte_crashes": ss["zero_byte_crashes"],
+            "prompt_anti_patterns": sum(us["totals"].values())},
             "floors": {"total_prefix_reclaimable_tok": floors["total_prefix_tokens"]["reclaimable"],
             "total_prefix_headroom_pct": floors["total_prefix_tokens"]["headroom_pct"],
             "hook_reclaimable_ms": floors["hook_latency_ms"]["reclaimable"], "mcp_zombies": floors["mcp_zombies"]["current"],
-            "at_practical_floor": floors["at_practical_floor"]}, "top_proposals": findings[:6],
+            "at_practical_floor": floors["at_practical_floor"]}, "unhobble": us, "top_proposals": findings[:6],
             "top_heavy_skills": ps["top_heavy_skills"]}, ensure_ascii=False, separators=(",", ":")))
         return 0
     if a.aj:
-        print(json.dumps({"gemini_home": str(gh), "workspace": str(ws) if ws else None, "prefix": ps, "floors": floors, "state": ss, "findings": findings}, indent=2, ensure_ascii=False))
+        print(json.dumps({"gemini_home": str(gh), "workspace": str(ws) if ws else None, "prefix": ps, "unhobble": us, "floors": floors, "state": ss, "findings": findings}, indent=2, ensure_ascii=False))
         return 0
     tp, hl, mz = floors["total_prefix_tokens"], floors["hook_latency_ms"], floors["mcp_zombies"]
+    ut = us["totals"]
     print(f"AGY Tune Doctor Report\n{'='*60}\nRules prefix   : ~{ps['rules_tokens_est']} tok ({ps['rules_bytes']} B)\n"
           f"Skills prefix  : ~{ps['skills_tokens_est']} tok ({ps['unique_skills']} unique, {len(ps['duplicate_skills'])} dup, {ps['heavy_desc_count']} heavy >{HEAVY_TOK}tok)\n"
+          f"Prompt audit   : {us['files_scanned']} rule(s), {len(us['flagged_files'])} flagged (boosters={ut['boosters']}, rituals={ut['verification_rituals']}, scaffolds={ut['reasoning_scaffolds']}, mandate_sub={ut['mandatory_delegation']}, bloated={ut['bloated_rules']})\n"
           f"State hygiene  : {ss['log_files']} cli logs, {ss['zero_byte_crashes']} empty crash logs\n"
           f"Floors/headroom: prefix ~{tp['current']}/{tp['floor']} tok (reclaimable ~{tp['reclaimable']}, {tp['headroom_pct']}%), hook ~{hl['current']}/{hl['floor']} ms, zombie MCP {mz['current']}/{mz['floor']}")
     if floors["at_practical_floor"] and not any(f["severity"] in ("HIGH", "MEDIUM") for f in findings):

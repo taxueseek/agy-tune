@@ -128,6 +128,51 @@ class FullPipelineTests(unittest.TestCase):
             self.assertEqual(cres["removed_empty_crashes"], 6)
             self.assertEqual(cres["removed_old_logs"], 5)
 
+    def test_doctor_unhobble_prompt_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome, ws = root / ".gemini", root / "ws"
+            ghome.mkdir(parents=True); ws.mkdir(parents=True)
+            # Rule with real anti-patterns outside code fences + noise inside code fences
+            bad_rule = (
+                "# Bad Harness Rules\n"
+                "IMPORTANT: You MUST ALWAYS NEVER CRITICAL MANDATORY follow this.\n"
+                "Please double-check your work and re-read after every edit.\n"
+                "Use <brainstorm> tags and think step-by-step.\n"
+                "Always delegate fact-finding to a sub-agent.\n"
+                "```markdown\n"
+                "IMPORTANT MUST CRITICAL double-check your work <brainstorm> always delegate to sub-agent\n"
+                "```\n"
+            )
+            (ws / "AGENTS.md").write_text(bad_rule, encoding="utf-8")
+            p = subprocess.run([sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(ws), "--json"],
+                               capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(root / ".agents")})
+            doc = json.loads(p.stdout)
+            u = doc["unhobble"]
+            t = u["totals"]
+            self.assertGreaterEqual(t["boosters"], 6)
+            self.assertEqual(t["verification_rituals"], 2)  # fenced code block ignored
+            self.assertEqual(t["reasoning_scaffolds"], 2)   # fenced code block ignored
+            self.assertEqual(t["mandatory_delegation"], 1)  # fenced code block ignored
+            prompt_msgs = [f["message"] for f in doc["findings"] if f["category"] == "prompt"]
+            self.assertTrue(any("boosters" in m for m in prompt_msgs))
+            self.assertTrue(any("verification ritual" in m for m in prompt_msgs))
+            self.assertTrue(any("reasoning scaffold" in m for m in prompt_msgs))
+            self.assertTrue(any("mandates sub-agent" in m for m in prompt_msgs))
+            # Clean rule + anti-patterns ONLY inside fenced code block must NOT be flagged
+            clean_ws = root / "clean_ws"
+            clean_ws.mkdir()
+            (clean_ws / "AGENTS.md").write_text(
+                "# Clean Rules\nState the goal and completion criteria.\n"
+                "```text\nIMPORTANT MUST CRITICAL double-check your work <brainstorm>\n```\n",
+                encoding="utf-8",
+            )
+            p2 = subprocess.run([sys.executable, str(SCRIPTS / "doctor.py"), "--workspace", str(clean_ws), "--json"],
+                                capture_output=True, text=True, check=True, env={**os.environ, "AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(root / ".agents")})
+            doc2 = json.loads(p2.stdout)
+            flagged_paths = [x["path"] for x in doc2["unhobble"]["flagged_files"]]
+            self.assertNotIn(str(clean_ws / "AGENTS.md"), flagged_paths)
+
     def test_audit_native_and_python_parity(self) -> None:
         from datetime import datetime, timedelta
         with tempfile.TemporaryDirectory() as td:
