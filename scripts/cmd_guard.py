@@ -21,7 +21,7 @@ CATASTROPHIC_RM_TARGETS = {
 }
 
 SECRET_READ_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:cat|head|tail|less|more|nl|bat|sed|awk|strings)\b"
+    r"^(?:cat|head|tail|less|more|nl|bat|sed|awk|strings)\b"
 )
 SECRET_PATH_RE = re.compile(
     r"(?:^|[\s/\"'=])("
@@ -85,8 +85,16 @@ def _append_event(action: str, cmd: str, reason: str) -> None:
         pass
 
 
+def _env_truthy(key: str) -> bool:
+    return os.environ.get(key, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _split_segments(cmd: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"[;&|\n]+", cmd) if seg.strip()]
+
+
 def check_rm_guardrail(cmd: str, cwd: str) -> tuple[str, str] | None:
-    if not re.search(r"(?:^|[;&|]\s*)rm\b", cmd):
+    if not re.search(r"(?:^|[;&|\n]\s*)rm\b", cmd):
         return None
     safe_roots: list[Path] = []
     for raw_root in (
@@ -104,8 +112,7 @@ def check_rm_guardrail(cmd: str, cwd: str) -> tuple[str, str] | None:
         except OSError:
             pass
 
-    for seg in re.split(r"[;&|]+", cmd):
-        seg = seg.strip()
+    for seg in _split_segments(cmd):
         if not (seg == "rm" or seg.startswith("rm ")):
             continue
         try:
@@ -159,23 +166,24 @@ def check_command(cmd: str, cwd: str) -> tuple[str, str] | None:
     rm_hit = check_rm_guardrail(cmd, cwd)
     if rm_hit:
         return rm_hit
-    if SECRET_READ_CMD_RE.search(cmd) and SECRET_PATH_RE.search(cmd) and not SAFE_ENV_EXAMPLE_RE.search(cmd):
-        return ("deny", "cmd-guard: blocked printing secret or .env file to stdout")
-    if GIT_FORCE_PUSH_RE.search(cmd):
-        return ("force_ask", "cmd-guard: git push --force/-f requires confirmation")
-    if GIT_PUSH_MAIN_RE.search(cmd):
-        return ("force_ask", "cmd-guard: direct git push to main/master requires confirmation")
-    if GIT_DESTRUCTIVE_RE.search(cmd):
-        return ("force_ask", "cmd-guard: git reset --hard or git clean -f requires confirmation")
-    if DOCKER_PRUNE_RE.search(cmd):
-        return ("force_ask", "cmd-guard: docker prune/volume rm requires confirmation")
+    for seg in _split_segments(cmd):
+        if SECRET_READ_CMD_RE.search(seg) and SECRET_PATH_RE.search(seg) and not SAFE_ENV_EXAMPLE_RE.search(seg):
+            return ("deny", "cmd-guard: blocked printing secret or .env file to stdout")
+        if GIT_FORCE_PUSH_RE.search(seg):
+            return ("force_ask", "cmd-guard: git push --force/-f requires confirmation")
+        if GIT_PUSH_MAIN_RE.search(seg):
+            return ("force_ask", "cmd-guard: direct git push to main/master requires confirmation")
+        if GIT_DESTRUCTIVE_RE.search(seg):
+            return ("force_ask", "cmd-guard: git reset --hard or git clean -f requires confirmation")
+        if DOCKER_PRUNE_RE.search(seg):
+            return ("force_ask", "cmd-guard: docker prune/volume rm requires confirmation")
     if SQL_DESTRUCTIVE_RE.search(cmd):
         return ("force_ask", "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation")
     return None
 
 
 def main() -> int:
-    if os.environ.get("AGY_CMD_GUARD_DISABLE") == "1" or (_state_dir() / "paused").exists():
+    if _env_truthy("AGY_CMD_GUARD_DISABLE") or (_state_dir() / "paused").exists():
         print('{"decision":"allow"}')
         return 0
     try:

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """agy-tune PreToolUse read_file guard (stdlib Python 3 fallback, fail-open)."""
 from __future__ import annotations
-import fcntl, json, os, subprocess, sys, tempfile, time
+import fcntl, json, os, sys, tempfile, time
 from pathlib import Path
 
 DEF_MAX_LINES, DEF_CLAMP, DEF_MAX_BYTES, DEF_DEDUP, DEF_IMG_KB = 250, 200, 32768, 60, 400
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 BIN_EXTS = IMG_EXTS | {".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"}
-CODE_EXTS = {".py",".js",".jsx",".ts",".tsx",".mjs",".cjs",".go",".rs",".c",".h",".cc",".cpp",".hpp",".java",".kt",".swift",".rb",".php",".cs",".scala",".lua"}
 
 def _eint(k: str, d: int, mn: int = 0) -> int:
     try:
@@ -107,18 +106,6 @@ def _check_dedup(sess: str, path: str, s: int, e: int, mt: int, sz: int, win: in
         os.close(fd)
     return None
 
-def _outline(path: str) -> str:
-    if os.environ.get("AGY_CONTEXT_GUARD_OUTLINE", "").strip().lower() not in {"1", "true", "yes", "on"}: return ""
-    if os.path.splitext(path)[1].lower() not in CODE_EXTS: return ""
-    for ag in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep", "/usr/bin/ast-grep"):
-        if os.access(ag, os.X_OK):
-            try:
-                p = subprocess.run([ag, "outline", path], capture_output=True, text=True, timeout=0.2)
-                if p.returncode == 0 and p.stdout.strip(): return "\nOutline:\n" + p.stdout[:1200]
-            except Exception: pass
-            break
-    return ""
-
 def evaluate(payload: dict) -> dict:
     if (_state_dir(False) / "paused").exists(): return {"decision": "allow"}
     tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else None
@@ -152,7 +139,7 @@ def evaluate(payload: dict) -> dict:
             fl, fb = _scan_lb(path, ml, mb)
             if fl > ml:
                 if clamp and _range_bytes(path, 1, cl_span, mb) <= mb: return _clamp(bn, 1, cl_span, "clamped unbounded read")
-                return _deny("deny", bn, 1, fl, f"context-guard: {bn} >{ml}L. Next: rg -n then read <=200L slice.{_outline(path)}")
+                return _deny("deny", bn, 1, fl, f"context-guard: {bn} >{ml}L. Next: rg -n then read <=200L slice.")
             if fb > mb: return _deny("deny", bn, 1, fl, f"context-guard: {bn} is {fb}B (>{mb}B, minified). Next: use rg/jq/head -c.")
             eff_e = max(1, fl)
         elif e_l is not None:

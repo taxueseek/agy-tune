@@ -99,14 +99,43 @@ def _py_status_pause_resume(cmd: str, tail: int, aj: bool, aa: bool) -> int:
                 it = json.loads(ln)
                 if it.get("action") in counts: counts[it["action"]] += 1; evs.append(it)
             except ValueError: pass
+    def _eint(k: str, d: int, mn: int = 0) -> int:
+        try: return max(mn, int(os.environ.get(k, "")))
+        except ValueError: return d
+    def _etruthy(k: str) -> bool:
+        return os.environ.get(k, "").strip().lower() in {"1", "true", "yes", "on"}
+    mode = os.environ.get("AGY_CONTEXT_GUARD_MODE") or "clamp"
+    cfg = {
+        "mode": mode,
+        "max_lines": _eint("AGY_CONTEXT_GUARD_MAX_LINES", 250, 1),
+        "max_bytes": _eint("AGY_CONTEXT_GUARD_MAX_BYTES", 32768, 1),
+        "dedup_sec": _eint("AGY_CONTEXT_GUARD_DEDUP_SEC", 60, 0),
+        "image_kb": _eint("AGY_CONTEXT_GUARD_IMAGE_KB", 400, 0),
+        "cmd_guard": not _etruthy("AGY_CMD_GUARD_DISABLE"),
+        "auto_compact": _etruthy("AGY_AUTO_COMPACT"),
+        "post_compact": not _etruthy("AGY_POST_COMPACT_DISABLE"),
+    }
     rec = evs[-tail:] if tail > 0 else []
     st = "paused" if sent.exists() else "active"
     if aa:
-        print(json.dumps({"state": st, "runtime": "python-fallback", "counts": counts, "recent": rec[-5:]}, separators=(",", ":")))
+        ag_rec = [{"action": r.get("action", ""), "file": r.get("file", ""), "range": f"{r.get('start', 0)}-{r.get('end', 0)}"} for r in rec[-5:]]
+        print(json.dumps({"state": st, "runtime": "python-fallback", "mode": mode, "counts": counts, "recent": ag_rec}, separators=(",", ":")))
     elif aj:
-        print(json.dumps({"state": st, "paused": sent.exists(), "runtime": "python-fallback", "state_dir": str(sd), "event_counts": counts, "recent_events": rec}, indent=2))
+        print(json.dumps({"state": st, "paused": sent.exists(), "runtime": "python-fallback", "state_dir": str(sd), "config": cfg, "event_counts": counts, "recent_events": rec}, indent=2))
     else:
-        print(f"AGY Tune Guard Status: {st} (python-fallback)\n  State dir : {sd}\n  Events    : clamp={counts['clamp']}, deny={counts['deny']}, dedup={counts['dedup']}")
+        print(
+            f"AGY Tune Guard Status: {st} (python-fallback, mode={mode})\n"
+            f"  State dir : {sd}\n"
+            f"  Limits    : max_lines={cfg['max_lines']}, max_bytes={cfg['max_bytes']}, dedup_sec={cfg['dedup_sec']}\n"
+            f"  Events    : clamp={counts['clamp']}, deny={counts['deny']}, dedup={counts['dedup']}, cmd_deny={counts['cmd_deny']}, cmd_ask={counts['cmd_ask']}, compact={counts['compact']}, post_compact={counts['post_compact']}"
+        )
+        if rec:
+            print(f"  Recent ({len(rec)}):")
+            for r in rec:
+                ts_s = time.strftime("%H:%M:%S", time.localtime(int(r.get("ts") or 0)))
+                print(f"    [{ts_s}] {r.get('action', '')} {r.get('file', '')} ({r.get('start', 0)}-{r.get('end', 0)})")
+        else:
+            print("  Recent    : none recorded yet (allow fast-path writes zero logs)")
     return 0
 
 def main() -> int:

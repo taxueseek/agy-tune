@@ -4,8 +4,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +11,6 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,7 +26,6 @@
 
 static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
 static const char *const BIN_EXTS[] = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL};
-static const char *const CODE_EXTS[] = {".py",".js",".jsx",".ts",".tsx",".mjs",".cjs",".go",".rs",".c",".h",".cc",".cpp",".hpp",".java",".kt",".swift",".rb",".php",".cs",".scala",".lua",NULL};
 static const char *const SKIP_DIRS[] = {".git",".hg",".svn","node_modules","dist","build","__pycache__",".venv","venv",".next",".nuxt","target",".cache","coverage",".trash",".pytest_cache",".mypy_cache",".ruff_cache",NULL};
 
 static long env_long(const char *k, long def, long minv) {
@@ -262,23 +258,6 @@ static long range_bytes_cap(const char *path, long s, long e, long cap) {
     close(fd); return acc;
 }
 
-static void try_outline(const char *path, char *out, size_t cap) {
-    out[0] = '\0';
-    if (!env_truthy("AGY_CONTEXT_GUARD_OUTLINE") || !has_ext(path, CODE_EXTS)) return;
-    const char *bs[] = {"/opt/homebrew/bin/ast-grep","/usr/local/bin/ast-grep","/usr/bin/ast-grep",NULL}, *ag = NULL;
-    for (int i = 0; bs[i]; i++) if (access(bs[i], X_OK) == 0) { ag = bs[i]; break; }
-    if (!ag) return;
-    int pfd[2]; if (pipe(pfd) != 0) return;
-    pid_t pid = fork();
-    if (pid == 0) { close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]); int d=open("/dev/null",O_WRONLY); if(d>=0){dup2(d,2);close(d);} execl(ag,"ast-grep","outline",path,(char*)NULL); _exit(127); }
-    close(pfd[1]); if (pid < 0) { close(pfd[0]); return; }
-    size_t len = 0; struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
-    while (len + 1 < cap && poll(&pf, 1, 180) > 0) { ssize_t r = read(pfd[0], out + len, cap - 1 - len); if (r <= 0) break; len += (size_t)r; }
-    close(pfd[0]); int st = 0; if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); waitpid(pid, &st, 0); }
-    while (len > 0 && ((unsigned char)out[len-1] & 0xC0) == 0x80) len--;
-    out[len] = '\0';
-}
-
 static int cmd_guard(void) {
     char sd[4096], pp[4128]; get_state_dir(sd, sizeof(sd), false); join_path(pp, sizeof(pp), sd, "paused");
     if (access(pp, F_OK) == 0) { puts("{\"decision\":\"allow\"}"); return 0; }
@@ -333,8 +312,7 @@ static int cmd_guard(void) {
         long fl = 0, fb = 0; scan_file_lb(path, ml, mb, &fl, &fb);
         if (fl > ml) {
             if (clamp && range_bytes_cap(path, 1, cl_span, mb) <= mb) { emit_clamp(bn, 1, cl_span, "clamped unbounded read"); return 0; }
-            char outl[1200]; try_outline(path, outl, sizeof(outl));
-            snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.%s%s", bn, ml, outl[0]?"\nOutline:\n":"", outl);
+            snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.", bn, ml);
             emit_deny("deny", bn, 1, fl, msg); return 0;
         }
         if (fb > mb) {
@@ -503,7 +481,8 @@ static int cmd_status(int tail, bool aj, bool aa) {
     char sd[4096], sent[4128], lp[4160]; get_state_dir(sd, sizeof(sd), false);
     join_path(sent, sizeof(sent), sd, "paused"); join_path(lp, sizeof(lp), sd, "events.jsonl");
     bool paused = (access(sent, F_OK) == 0);
-    int cc = 0, cd = 0, cu = 0, ccd = 0, cca = 0, ccp = 0, cpc = 0, rcap = (tail>0 && tail<=64) ? tail : 10, rcnt = 0; EvRec ring[64];
+    int cc = 0, cd = 0, cu = 0, ccd = 0, cca = 0, ccp = 0, cpc = 0;
+    int rcap = (tail > 0) ? (tail <= 64 ? tail : 64) : 1, rcnt = 0; EvRec ring[64];
     FILE *f = fopen(lp, "r");
     if (f) {
         char ln[2048];
@@ -519,12 +498,14 @@ static int cmd_status(int tail, bool aj, bool aa) {
         }
         fclose(f);
     }
-    int shown = rcnt < rcap ? rcnt : rcap, si = rcnt > rcap ? rcnt - rcap : 0;
+    int shown = (tail <= 0) ? 0 : (rcnt < rcap ? rcnt : rcap), si = rcnt > rcap ? rcnt - rcap : 0;
     const char *mode = getenv("AGY_CONTEXT_GUARD_MODE"); if (!mode || !*mode) mode = "clamp";
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
     long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0), ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
     if (aa) {
-        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"%s\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"cmd_deny\":%d,\"cmd_ask\":%d,\"compact\":%d,\"post_compact\":%d},\"recent\":[", paused?"paused":"active", mode, cc, cd, cu, ccd, cca, ccp, cpc);
+        printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"", paused?"paused":"active");
+        fprint_jstr(stdout, mode, 64);
+        printf("\",\"counts\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"cmd_deny\":%d,\"cmd_ask\":%d,\"compact\":%d,\"post_compact\":%d},\"recent\":[", cc, cd, cu, ccd, cca, ccp, cpc);
         int st = shown > 5 ? shown - 5 : 0;
         for (int i = st; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"action\":\"%s\",\"file\":\"", i>st?",":"", r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"range\":\"%ld-%ld\"}", r->s, r->e); }
         puts("]}"); return 0;
@@ -532,8 +513,10 @@ static int cmd_status(int tail, bool aj, bool aa) {
     if (aj) {
         printf("{\"state\":\"%s\",\"paused\":%s,\"runtime\":\"native-c\",\"state_dir\":\"", paused?"paused":"active", paused?"true":"false");
         fprint_jstr(stdout, sd, 4096);
-        printf("\",\"config\":{\"mode\":\"%s\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"outline\":%s,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
-               mode, ml, mb, ds, ik, env_truthy("AGY_CONTEXT_GUARD_OUTLINE")?"true":"false",
+        printf("\",\"config\":{\"mode\":\"");
+        fprint_jstr(stdout, mode, 64);
+        printf("\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
+               ml, mb, ds, ik,
                env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", env_truthy("AGY_AUTO_COMPACT")?"true":"false",
                env_truthy("AGY_POST_COMPACT_DISABLE")?"false":"true",
                cc, cd, cu, ccd, cca, ccp, cpc);

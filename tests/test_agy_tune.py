@@ -201,9 +201,28 @@ class FullPipelineTests(unittest.TestCase):
     def test_control_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = {**os.environ, "AGY_CONTEXT_GUARD_DATA_DIR": td}
+            (Path(td) / "events.jsonl").write_text(
+                json.dumps({"ts": 1700000000, "action": "clamp", "file": "demo.py", "start": 1, "end": 200, "reason": "test"}) + "\n",
+                encoding="utf-8",
+            )
             subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "pause"], check=True, capture_output=True, env=env)
-            st = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--json"], check=True, capture_output=True, text=True, env=env).stdout)
-            self.assertTrue(st["paused"])
+            st_c = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--json"], check=True, capture_output=True, text=True, env=env).stdout)
+            st_py = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--json"], check=True, capture_output=True, text=True, env={**env, "AGY_FORCE_PYTHON": "1"}).stdout)
+            self.assertTrue(st_c["paused"])
+            self.assertTrue(st_py["paused"])
+            self.assertEqual(set(st_c["config"].keys()), set(st_py["config"].keys()))
+            self.assertNotIn("outline", st_c["config"])
+            self.assertEqual(st_c["event_counts"], st_py["event_counts"])
+            # --tail 0 must suppress recent_events on both native C and Python fallback
+            st_c0 = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--tail", "0", "--json"], check=True, capture_output=True, text=True, env=env).stdout)
+            st_py0 = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--tail", "0", "--json"], check=True, capture_output=True, text=True, env={**env, "AGY_FORCE_PYTHON": "1"}).stdout)
+            self.assertEqual(st_c0["recent_events"], [])
+            self.assertEqual(st_py0["recent_events"], [])
+            # --agent parity
+            ag_c = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--agent"], check=True, capture_output=True, text=True, env=env).stdout)
+            ag_py = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "status", "--agent"], check=True, capture_output=True, text=True, env={**env, "AGY_FORCE_PYTHON": "1"}).stdout)
+            self.assertEqual(ag_c["mode"], ag_py["mode"])
+            self.assertEqual(ag_c["recent"], ag_py["recent"])
             subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "resume"], check=True, capture_output=True, env=env)
             subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "ledger", "add", "--lever", "test-l", "--verdict", "keep", "--reason", "faster", "--delta-ms", "-10"], check=True, capture_output=True, env=env)
             lg = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "control.py"), "ledger", "show", "--json"], check=True, capture_output=True, text=True, env=env).stdout)
@@ -253,9 +272,14 @@ class CmdGuardTests(unittest.TestCase):
         self.assertCmdAll("psql -c 'DROP TABLE users;'", "force_ask")
         self.assertCmdAll("psql -c 'TRUNCATE TABLE logs;'", "force_ask")
         self.assertCmdAll("git status && pytest -q", "allow")
+        # Multiline commands and per-segment secret scoping parity (C & Python)
+        self.assertCmdAll("cd /tmp\nrm -rf /", "deny")
+        self.assertCmdAll("echo hi\ncat .env", "deny")
+        self.assertCmdAll("cat README.md && echo .env", "allow")
 
     def test_disable_pause_and_fail_open(self) -> None:
         self.assertCmdAll("rm -rf /", "allow", env_extra={"AGY_CMD_GUARD_DISABLE": "1"})
+        self.assertCmdAll("rm -rf /", "allow", env_extra={"AGY_CMD_GUARD_DISABLE": "true"})
         for label, cmd in self.targets:
             with self.subTest(paused=label), tempfile.TemporaryDirectory() as sdir:
                 (Path(sdir) / "paused").write_text("1\n", encoding="utf-8")
