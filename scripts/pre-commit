@@ -15,6 +15,7 @@ python3 -m py_compile \
   scripts/fallback.py \
   scripts/auto_compact.py \
   scripts/bench.py \
+  scripts/ssd_audit.py \
   skills/agy-tune/scripts/run.py \
   tests/test_agy_tune.py
 

@@ -1020,6 +1020,17 @@ static bool check_segment_guard(const char *seg, const char *cwd, const char **d
     return false;
 }
 
+static bool has_unquoted_redirect(const char *s) {
+    char q = 0;
+    for (const char *p = s; *p; p++) {
+        if (!q && (*p == '\'' || *p == '"')) q = *p;
+        else if (q && *p == q) q = 0;
+        else if (*p == '\\' && q != '\'' && p[1]) { p++; continue; }
+        else if (!q && *p == '>') return true;
+    }
+    return false;
+}
+
 static int cmd_shell_guard(void) {
     if (env_truthy("AGY_CMD_GUARD_DISABLE")) { puts("{\"decision\":\"allow\"}"); return 0; }
     char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
@@ -1039,6 +1050,8 @@ static int cmd_shell_guard(void) {
     if (!jval_str(cv, cmd, sizeof(cmd)) || !cmd[0]) {
         puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0;
     }
+    bool is_daemon = false;
+    if (args) jval_bool(jobj_get(args, "IsDaemon"), &is_daemon);
     jval_str(jobj_get(raw, "cwd"), cwd, sizeof(cwd));
     if (raw != sbuf) free(raw);
 
@@ -1068,6 +1081,12 @@ static int cmd_shell_guard(void) {
     if (ci_has_phrase(cmd, "drop", "database") || ci_has_phrase(cmd, "drop", "schema") ||
         ci_has_phrase(cmd, "drop", "table") || ci_has_phrase(cmd, "truncate", "table")) {
         emit_cmd_dec("force_ask", cmd, "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation");
+        return 0;
+    }
+
+    /* 6. SSD write-amplification guard: daemon without output redirection */
+    if (is_daemon && !env_truthy("AGY_SSD_GUARD_DISABLE") && !has_unquoted_redirect(cmd)) {
+        emit_cmd_dec("force_ask", cmd, "cmd-guard: daemon without output redirection may trigger agy O(T^2) task-*.log SSD write amplification; add '> /tmp/daemon.log 2>&1' or confirm");
         return 0;
     }
 
@@ -1947,10 +1966,11 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
     if (run_cmd_hooks > 1) { char m[256]; snprintf(m, sizeof(m), "%d PreToolUse hooks stack synchronously on run_command.", run_cmd_hooks); add_finding(findings, &nf, 128, "INFO", "hooks", m, "Review overlapping run_command hooks (e.g. agy-tune + rtk).", 0, 4 * (run_cmd_hooks - 1), "REVIEW"); }
 
     /* 6. Check state hygiene */
-    int zc = 0, lc = 0; long long lbytes = 0;
-    char cdir[4160], ldir[4160];
+    int zc = 0, lc = 0, tl_cnt = 0, tl_large = 0; long long lbytes = 0, tl_bytes = 0, tl_max = 0;
+    char cdir[4160], ldir[4160], bdir[4160];
     join_path(cdir, sizeof(cdir), gh, "antigravity-cli/crashes");
     join_path(ldir, sizeof(ldir), gh, "antigravity-cli/log");
+    join_path(bdir, sizeof(bdir), gh, "antigravity-cli/brain");
     DIR *dp = opendir(cdir);
     if (dp) {
         struct dirent *de;
@@ -1975,8 +1995,37 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
         }
         closedir(dp);
     }
+    dp = opendir(bdir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            if (de->d_name[0] == '.') continue;
+            char tdir[4352]; snprintf(tdir, sizeof(tdir), "%s/%s/.system_generated/tasks", bdir, de->d_name);
+            DIR *tdp = opendir(tdir);
+            if (!tdp) continue;
+            struct dirent *tde;
+            while ((tde = readdir(tdp))) {
+                size_t l = strlen(tde->d_name);
+                if (!strncmp(tde->d_name, "task-", 5) && l > 9 && !strcmp(tde->d_name + l - 4, ".log")) {
+                    char fp[4480]; snprintf(fp, sizeof(fp), "%s/%s", tdir, tde->d_name); struct stat st;
+                    if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)) {
+                        long long sz = (long long)st.st_size;
+                        tl_cnt++; tl_bytes += sz;
+                        if (sz > tl_max) tl_max = sz;
+                        if (sz >= 10LL * 1024 * 1024) tl_large++;
+                    }
+                }
+            }
+            closedir(tdp);
+        }
+        closedir(dp);
+    }
     if (zc >= 5) { char m[256]; snprintf(m, sizeof(m), "%d empty (0-byte) crash logs.", zc); add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --clean-safe'.", 0, 0, "SAFE_REVERSIBLE"); }
     if (lc >= 100 || lbytes >= 10 * 1024 * 1024) { char m[256]; snprintf(m, sizeof(m), "%d CLI logs (%.1f MB) in antigravity-cli/log.", lc, (double)lbytes/(1024.0*1024.0)); add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --clean-safe' to keep latest 30 logs.", 0, 0, "SAFE_REVERSIBLE"); }
+    if (tl_large > 0) {
+        char m[256]; snprintf(m, sizeof(m), "%d task-*.log file(s) >= 10 MB (max %.1f MB; total %.1f MB).", tl_large, (double)tl_max/(1024.0*1024.0), (double)tl_bytes/(1024.0*1024.0));
+        add_finding(findings, &nf, 128, tl_max >= 50LL * 1024 * 1024 ? "MEDIUM" : "INFO", "state", m, "Run 'run.sh ssd-audit' to verify active write amplification or clean stale task logs.", 0, 0, "SAFE_REVERSIBLE");
+    }
     if (norph) { char m[256]; snprintf(m, sizeof(m), "%d orphaned sidecar entry(ies) for disabled plugin(s): %s.", norph, orphans[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove disabled plugin entries from config/config.json sidecars.", 0, 0, "SAFE_REVERSIBLE"); }
     if (nghost) { char m[256]; snprintf(m, sizeof(m), "%d ghost plugin entry(ies) in config/config.json not found on disk: %s.", nghost, ghosts[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove stale plugin entries from config/config.json.", 0, 0, "SAFE_REVERSIBLE"); }
 
@@ -2023,8 +2072,8 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
                    flagged[i].boost, flagged[i].rit, flagged[i].scaf, flagged[i].sub, flagged[i].tok);
         }
         printf("]},\"floors\":{\"total_prefix_tokens\":{\"current\":%d,\"floor\":1900,\"reclaimable\":%d,\"headroom_pct\":%.1f},\"hook_latency_ms\":{\"current\":%d,\"floor\":5,\"reclaimable\":%d},\"mcp_zombies\":{\"current\":%d,\"floor\":0,\"reclaimable\":%d},\"at_practical_floor\":%s},"
-               "\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"orphaned_sidecars\":[",
-               t_cur, t_rec, t_pct, 5 + hook_ms, hook_ms, mcp_zombies, mcp_zombies, at_floor?"true":"false", zc, lc, lbytes);
+               "\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"orphaned_sidecars\":[",
+               t_cur, t_rec, t_pct, 5 + hook_ms, hook_ms, mcp_zombies, mcp_zombies, at_floor?"true":"false", zc, lc, lbytes, tl_cnt, tl_bytes, tl_max, tl_large);
         for (int i = 0; i < norph; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, orphans[i], 96); putchar('"'); }
         fputs("],\"ghost_plugins\":[", stdout);
         for (int i = 0; i < nghost; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, ghosts[i], 64); putchar('"'); }

@@ -10,7 +10,7 @@ FALLBACK = SCRIPTS / "fallback.py"
 
 def call_json(cmd: list[str], payload: str = "", env_extra: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
-    for k in ("AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC", "AGY_CMD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_POST_COMPACT_DISABLE"):
+    for k in ("AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC", "AGY_CMD_GUARD_DISABLE", "AGY_SSD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_POST_COMPACT_DISABLE"):
         env.pop(k, None)
     if env_extra: env.update(env_extra)
     p = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
@@ -87,6 +87,27 @@ class GuardAndHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as sdir:
             p = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .env"}}})
             self.assertEqual(call_json([str(BIN), "cmd-guard"], p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_CMD_GUARD_DISABLE": "1"})["decision"], "allow")
+
+    def test_cmd_guard_daemon_ssd_protection(self) -> None:
+        cases = [
+            ({"CommandLine": "npm run dev", "IsDaemon": True}, "force_ask"),
+            ({"CommandLine": "python3 -c 'print(\"a > b\")'", "IsDaemon": True}, "force_ask"),
+            ({"CommandLine": "npm run dev > /tmp/dev.log 2>&1", "IsDaemon": True}, "allow"),
+            ({"CommandLine": "npm run dev", "IsDaemon": False}, "allow"),
+            ({"CommandLine": "npm run dev"}, "allow"),
+        ]
+        for lbl, cmd in self.cmd_targets:
+            for args, exp in cases:
+                with self.subTest(impl=lbl, args=args), tempfile.TemporaryDirectory() as sdir:
+                    p = json.dumps({"cwd": str(self.tmp), "toolCall": {"name": "run_command", "args": args}})
+                    res = call_json(cmd, p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})
+                    self.assertEqual(res["decision"], exp, msg=f"{lbl}: {res}")
+                    if exp == "force_ask":
+                        self.assertIn("SSD write amplification", res["reason"])
+            with self.subTest(impl=lbl, disabled=True), tempfile.TemporaryDirectory() as sdir:
+                p = json.dumps({"cwd": str(self.tmp), "toolCall": {"name": "run_command", "args": {"CommandLine": "npm run dev", "IsDaemon": True}}})
+                res = call_json(cmd, p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_SSD_GUARD_DISABLE": "1"})
+                self.assertEqual(res["decision"], "allow", msg=f"{lbl}: {res}")
 
     def test_stop_and_post_compact_with_transcript_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -177,9 +198,71 @@ class NativeDiagnosticsTests(unittest.TestCase):
             out2 = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "auto_compact.py"), "--gemini-dir", str(gh), "--dry-run", "--json"], capture_output=True, text=True, check=True, env=env).stdout)
             self.assertEqual(out2["candidates"], [])
 
+    def test_doctor_and_ssd_audit_task_logs_and_codex_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); ghome = root / ".gemini"; ahome = root / ".agents"; codex = root / ".codex"; ws = root / "ws"; sdir = root / "state"
+            ws.mkdir(); codex.mkdir()
+            tdir = ghome / "antigravity-cli/brain/conv-1/.system_generated/tasks"
+            tdir.mkdir(parents=True)
+            old_big = tdir / "task-1.log"
+            active_big = tdir / "task-2.log"
+            small_log = tdir / "task-3.log"
+            old_big.write_bytes(b"A" * (11 * 1024 * 1024))
+            active_big.write_bytes(b"B" * (12 * 1024 * 1024))
+            small_log.write_bytes(b"C" * 4096)
+            old_ts = time.time() - (10 * 86400)
+            os.utime(old_big, (old_ts, old_ts))
+
+            # Build simulated Codex logs_2.sqlite with high cumulative seq
+            cdb = codex / "logs_2.sqlite"
+            con = sqlite3.connect(cdb)
+            con.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT)")
+            con.execute("INSERT INTO logs (id, msg) VALUES (150000000, 'x')")
+            con.execute("DELETE FROM logs")
+            con.commit(); con.close()
+
+            env = {"AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(ahome), "AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+            doc = call_json([str(BIN), "doctor", "--workspace", str(ws), "--json"], env_extra=env)
+            self.assertEqual(doc["state"]["task_log_files"], 3)
+            self.assertEqual(doc["state"]["large_task_logs"], 2)
+            self.assertEqual(doc["state"]["max_task_log_bytes"], 12 * 1024 * 1024)
+            self.assertTrue(any("task-*.log" in f["message"] for f in doc["findings"]))
+
+            # ssd_audit.py JSON scan
+            audit = json.loads(subprocess.run(
+                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--codex-dir", str(codex), "--skip-smart", "--skip-procs", "--json"],
+                capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(audit["agy_task_logs"]["count"], 3)
+            self.assertEqual(len(audit["agy_task_logs"]["large_logs"]), 2)
+            self.assertEqual(len(audit["agy_task_logs"]["active_large_logs"]), 1)
+            self.assertEqual(audit["codex_sqlite"]["risk"], "HIGH")
+            self.assertEqual(audit["codex_sqlite"]["cumulative_seq"], 150000000)
+            sev_by_cat = {f["category"]: f["severity"] for f in audit["findings"]}
+            self.assertEqual(sev_by_cat.get("agy-task-log"), "HIGH")
+            self.assertEqual(sev_by_cat.get("codex-sqlite"), "HIGH")
+
+            # --clean-stale-logs dry-run keeps all files; --apply removes ONLY old_big
+            dry = json.loads(subprocess.run(
+                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--clean-stale-logs", "--days", "7", "--min-mb", "10", "--json"],
+                capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual([c["path"] for c in dry["candidates"]], [str(old_big)])
+            self.assertEqual(dry["removed_count"], 0)
+            self.assertTrue(old_big.exists())
+
+            applied = json.loads(subprocess.run(
+                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--clean-stale-logs", "--days", "7", "--min-mb", "10", "--apply", "--json"],
+                capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(applied["removed_count"], 1)
+            self.assertFalse(old_big.exists())
+            self.assertTrue(active_big.exists())
+            self.assertTrue(small_log.exists())
+
     def test_manifests_and_hooks_integrity(self) -> None:
         pkg = json.loads((ROOT / "package.json").read_text())
-        for req in ("scripts/context_guard.c", "scripts/fallback.py", "scripts/auto_compact.py", "scripts/bench.py", "hooks.json"):
+        for req in ("scripts/context_guard.c", "scripts/fallback.py", "scripts/auto_compact.py", "scripts/bench.py", "scripts/ssd_audit.py", "hooks.json"):
             self.assertIn(req, pkg["files"])
         hooks = json.loads((ROOT / "hooks.json").read_text())
         self.assertIn("agy-tune", hooks)

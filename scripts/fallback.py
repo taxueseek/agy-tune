@@ -81,12 +81,31 @@ def cmd_guard() -> int:
             print(json.dumps({"decision": "deny", "reason": f"context-guard: span >{ml}L. Next: read <=200L."})); return 0
     print('{"decision":"allow"}'); return 0
 
+def _has_unquoted_redirect(cmd: str) -> bool:
+    q = ""
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if not q and ch in ("'", '"'):
+            q = ch
+        elif q and ch == q:
+            q = ""
+        elif ch == "\\" and q != "'" and i + 1 < n:
+            i += 2
+            continue
+        elif not q and ch == ">":
+            return True
+        i += 1
+    return False
+
 def cmd_shell_guard() -> int:
     if os.environ.get("AGY_CMD_GUARD_DISABLE", "").lower() in {"1","true","yes","on"} or (state_dir(False) / "paused").exists():
         print('{"decision":"allow"}'); return 0
     p = _read_json_stdin()
     tc = p.get("toolCall") or {}
-    cmd = str((tc.get("args") or {}).get("CommandLine") or "") if tc.get("name") == "run_command" else ""
+    args = tc.get("args") or {}
+    cmd = str(args.get("CommandLine") or args.get("command") or "") if tc.get("name") == "run_command" else ""
     if not cmd: print('{"decision":"allow"}'); return 0
     for seg in (s.strip() for s in re.split(r"[;&|\n]+", cmd) if s.strip()):
         if seg.startswith("rm ") and re.search(r"\s-[a-zA-Z]*r[a-zA-Z]*f|\s-[a-zA-Z]*f[a-zA-Z]*r", seg):
@@ -97,6 +116,8 @@ def cmd_shell_guard() -> int:
         for rx, rsn in ASK_RES:
             if rx.search(seg):
                 print(json.dumps({"decision": "force_ask", "reason": rsn})); return 0
+    if bool(args.get("IsDaemon")) and os.environ.get("AGY_SSD_GUARD_DISABLE", "").lower() not in {"1","true","yes","on"} and not _has_unquoted_redirect(cmd):
+        print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: daemon without output redirection may trigger agy O(T^2) task-*.log SSD write amplification; add '> /tmp/daemon.log 2>&1' or confirm"})); return 0
     print('{"decision":"allow"}'); return 0
 
 def cmd_session_start() -> int:

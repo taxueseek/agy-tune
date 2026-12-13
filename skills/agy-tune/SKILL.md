@@ -13,7 +13,7 @@ Use bundled `scripts/run.sh` beside this file (`<RUN>`; zero-Python native C ent
 ## Quick Commands
 - One-shot baseline: `sh <RUN> check --workspace "$PWD" --since 7d --agent`
 - Guard control: `sh <RUN> status|pause|resume [--json|--agent]`
-- Ledger / bench / compact: `sh <RUN> ledger show|add` | `bench guard|agy` | `compact --dry-run|--enable|--disable`
+- Ledger / bench / compact / SSD: `sh <RUN> ledger show|add` | `bench guard|agy` | `compact --dry-run|--enable|--disable` | `ssd-audit [--clean-stale-logs]`
 
 ## Workflow
 1. **Baseline (Read-Only)**: Run `sh <RUN> check --workspace "$PWD" --since 7d --agent`. Stop if `at_practical_floor` with no HIGH/MEDIUM findings or `[PLATEAU]`.

@@ -42,6 +42,7 @@
     "scripts/fallback.py",
     "scripts/auto_compact.py",
     "scripts/bench.py",
+    "scripts/ssd_audit.py",
     "scripts/smoke.sh",
     "assets/",
     "docs/",
