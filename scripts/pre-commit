@@ -1,26 +1,20 @@
 #!/bin/sh
 # Fast deterministic pre-commit gate for agy-tune (<2s).
-# Rebuilds native C guard if source changed, checks syntax, and runs parity/SSOT tests.
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT_DIR"
 
 if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
-  if [ ! -x ./bin/context-guard ] || [ ./scripts/context_guard.c -nt ./bin/context-guard ]; then
+  if [ ! -x ./bin/agy-tune ] || [ ./scripts/context_guard.c -nt ./bin/agy-tune ]; then
     sh ./scripts/build-native.sh
   fi
 fi
 
 python3 -m py_compile \
-  scripts/context_guard.py \
-  scripts/cmd_guard.py \
+  scripts/fallback.py \
   scripts/auto_compact.py \
-  scripts/control.py \
-  scripts/doctor.py \
-  scripts/audit_context_bloat.py \
   scripts/bench.py \
-  scripts/session_start.py \
   skills/agy-tune/scripts/run.py \
   tests/test_agy_tune.py
 

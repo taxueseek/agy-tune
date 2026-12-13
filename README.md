@@ -2,9 +2,19 @@
 
 **English** | [中文](README.zh.md) | [日本語](README.ja.md)
 
-**Performance, token-saving, hot-control guard, and environment diagnostics plugin for Google Antigravity (`agy` CLI & Desktop).**
+**Unified native C99 (~2 ms) performance, token-saving, safety guardrail, and diagnostics plugin for Google Antigravity (`agy` CLI & Desktop).**
 
-*Stop context bloat, keep `read_file` guard hooks at ~4.5–7 ms with instant pause/status, avoid desktop cloud-review traps, and audit your Antigravity setup — zero external dependencies.*
+*Eliminate context bloat, fix cold-start exploration turns, guard `read_file` and `run_command` in ~2 ms, and run full environment + transcript diagnostics in ~8 ms — zero external dependencies.*
+
+---
+
+## What's New in v1.4.0
+
+- **Single-Engine Native C99 Core (`bin/agy-tune`)**: Ported `doctor`, `ledger`, and a new 1-shot `check` (`doctor` + `audit` + `status` + `ledger`) into the unified C99 binary, cutting the 4-command diagnostic workflow from **111.4 ms -> 8.2 ms** (**13.6x faster**).
+- **65% Smaller Script Layer**: Deleted 7 duplicated Python/shell mirror scripts (`context_guard.py`, `cmd_guard.py`, `session_start.py`, `audit_context_bloat.py`, `control.py`, `doctor.py`, `run-guard.sh`) and consolidated fallback into a single 130-line `scripts/fallback.py` + zero-fork `skills/agy-tune/scripts/run.sh`.
+- **Fixed `SessionStart` Protojson Contract**: Now emits Antigravity's strict `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` payload so cold sessions actually receive `[agy-tune snapshot]` instead of silently failing protojson deserialization.
+- **Zero-Idle Hook Hygiene**: Merged 5 fragmented `hooks.json` entries into 1 active `agy-tune` group; disabled opt-in `Stop` auto-compact by default (`0 ms/turn` idle overhead until enabled via `compact --enable`); `post-compact` uses stdin `transcriptPath` (CLI / Antigravity 2.0 / IDE) and shortcuts via `stat` file size with zero 64 KB transcript reads on normal turns.
+- **Hot-Path Micro-Optimizations**: Single-pass `scan_file_lb` (no double file open on clamp), fixed-size binary dedup ring (`read-cache-<uid>.bin`), and expanded `doctor` checks for ghost plugins and stacked `run_command` hooks.
 
 ---
 
@@ -13,98 +23,69 @@
 ```mermaid
 flowchart LR
   Agent["Agent Session\n(CLI / Desktop)"] --> Rules["rules/AGENTS.md\n(CLI rg / Desktop Allowlist + Short Replies)"]
-  Agent --> Hook["PreToolUse: run-guard.sh\n(Zero-Fork Router)"]
-  Hook --> Pause{"paused sentinel?\n(<0.05ms stat)"}
-  Pause -- Yes --> Allow["allow"]
-  Pause -- No --> Guard["bin/context-guard (C99 ~7ms)\nfallback: context_guard.py"]
-  Guard -- "allow fast-path" --> Allow
-  Guard -- "clamp / deny / dedup" --> Log["PLUGIN_DATA/events.jsonl\n(256KB rotate)"]
-  User["User / Skill run.py"] --> Control["status / pause / resume\ndoctor / audit"]
-  Log --> Control
+  Agent --> Hooks["hooks.json -> bin/agy-tune\n(Unified C99 ~2ms | fallback.py)"]
+  Hooks --> SS["SessionStart\n(injectSteps snapshot <=800B)"]
+  Hooks --> RG["PreToolUse: read_file\n(250L/32KB clamp, binary dedup)"]
+  Hooks --> CG["PreToolUse: run_command\n(rm -rf / secrets / git / SQL)"]
+  Hooks --> PC["PreInvocation: post-compact\n(stat shortcut -> 1-shot restore)"]
+  User["User / run.sh"] --> Diag["check | doctor | audit\nstatus | pause | resume | ledger"]
 ```
 
-1. **Anti-Bloat Rules (`rules/AGENTS.md`)**: Locate exact lines first, then read in 150–200 line slices; prefer `rg -n` on CLI and built-in read-only allowlist commands (`grep -rn`, `git ls-files` with `|`) on Antigravity Desktop to skip 2–3 s cloud review delays; keep final replies conclusion-first without dumping large code blocks.
-2. **Millisecond Guard Hooks (`PreToolUse` + `SessionStart`)**: Dual cap at 250 lines and 32 KB, native `overwrite` auto-clamp to 200 lines by default, non-blocking `flock` 60 s duplicate-read dedup cache, long-context image read circuit breaker, `<0.05 ms` restart-free `pause` sentinel, and zero-write `allow` fast path with 256 KB rotating `events.jsonl` for instant `status` verification.
-3. **Offline Diagnostics & Trend Audit (`doctor.py` + `audit_context_bloat.py`)**: Detect fake-disabled zombie MCP processes, static prefix token bloat, duplicate skills, and before/after session bloat trends.
+1. **Anti-Bloat Rules (`rules/AGENTS.md`)**: Locate exact lines first (`rg -n` on CLI; allowlisted `grep -rn` / `git ls-files` on Desktop), read 150–200 line slices, batch commands, and reply conclusion-first.
+2. **Unified Native C99 Engine (`bin/agy-tune`, symlinked as `bin/context-guard`)**:
+   - `guard` (`read_file`): 250-line / 32 KB cap, single-pass scan, default `overwrite` 200-line auto-clamp, binary `flock` 60 s dedup cache, `<0.05 ms` `paused` sentinel.
+   - `cmd-guard` (`run_command`): `deny` catastrophic `rm -rf` & secret printing (`.env`, SSH private keys, OAuth creds); `force_ask` force-push, push to `main`/`master`, `git reset --hard`/`clean -f`, `docker prune`, destructive SQL.
+   - `session-start` & `post-compact`: strict `injectSteps` contract, `transcriptPath`-aware across CLI / Antigravity 2.0 / IDE.
+3. **1-Shot Diagnostics & Control (`check`, `doctor`, `audit`, `ledger`, `bench`)**: Detect zombie MCPs, static prefix bloat, duplicate skills, unhobble prompt anti-patterns, ghost plugins, stacked hooks, and historical session bloat trends.
 
 ---
 
-## Measured Impact
+## Measured Impact (macOS arm64)
 
-Benchmarked on macOS (arm64) + `agy 1.5.14` with controlled A/B tasks (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
-
-| Metric | Before | After | Delta |
+| Metric | Before | After (v1.4.0) | Delta |
 | :--- | :--- | :--- | :--- |
-| Peak context on broad multi-file investigation | 79.9k tokens | **44.2k tokens** | **-44.8%** |
-| New input / cache read tokens on multi-file task | 82.0k / 277.0k | **44.2k / 102.8k** | **-46.1% / -62.9%** |
-| 50 KB single-line minified file guard latency (20-run median) | 288.1 ms (Python) | **7.2 ms (Native C)** | **-97.5% (39.8x faster)** |
-| `run-guard.sh` zero-fork router pass-through (median / p95) | 9.39 ms / 15.46 ms | **4.55 ms / 5.04 ms** | **-51.5% / -67.4%** |
-| Fake-disabled MCP zombie subprocesses per session | 1 / session | **0** | **Eliminated** |
+| 4-command diagnostic workflow (`doctor`+`audit`+`status`+`ledger`) | 111.4 ms (`run.py`) | **8.2 ms** (`bin/agy-tune check`) / **10.9 ms** (`run.sh`) | **10.3x–13.6x faster** |
+| Environment doctor (`doctor --workspace`) | 35.1 ms (`doctor.py`) | **8.6 ms** (`run.sh`) | **4.1x faster** |
+| Guard status (`status`) | 15.6 ms (`run.py`) / 35.3 ms (`cli.js`) | **2.5 ms** (direct) / **5.7 ms** (`run.sh`) | **2.7x–14.0x faster** |
+| `read_file` guard (interleaved A/B, 20 samples) | 27.6 ms (Python) | **2.3 ms** (Native C99) | **12.0x faster (-91.7%)** |
+| Idle `Stop` hook (when `AGY_AUTO_COMPACT` is off) | 4.0 ms/turn | **0 ms/turn** (disabled until `compact --enable`) | **Eliminated** |
+| Multi-file exploration peak context (A/B same prompt) | 79.9k tokens | **44.2k tokens** | **-44.8%** |
+| Non-C script/test codebase (`scripts/*.py,js,sh` + `tests/`) | 2,942 lines | **1,024 lines** | **-65.2%** |
 
 ---
 
-## Quick Install (1 Minute)
-
-### Option 1: One-command npm / npx install (Recommended)
-
-Installs the full Antigravity plugin (`rules`, `PreToolUse`/`SessionStart` hooks, built-in `agy-tune` skill), compiles the native C99 guard, and enables it automatically:
+## Quick Install
 
 ```bash
+# Recommended: install plugin, compile native C99 engine, and enable
 npx -y agy-tune install
-```
 
-### Option 2: Let Antigravity install it for you
-
-Send this message directly in Antigravity:
-
-```text
-Please install the full agy-tune Antigravity plugin (rules, PreToolUse hook, and diagnostics skill) by running `npx -y agy-tune install`, then run `status` and `doctor` to verify the native C guard is active.
-```
-
-### Option 3: Install via `agy plugin install`
-
-```bash
+# Or via Antigravity CLI
 agy plugin install https://github.com/taxueseek/agy-tune
-# Optional: compile the native C99 guard in ~0.2s (falls back to stdlib Python 3 automatically)
 ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 ```
-
-### Option 4: Try the diagnostics skill via `skills.sh`
-
-```bash
-npx skills add taxueseek/agy-tune
-```
-
-> Note: Installing only the standalone skill via `skills.sh` enables `doctor`, `audit`, and guard control; run `npx -y agy-tune install` to activate the full `PreToolUse` native C guard and `rules/AGENTS.md`.
 
 ---
 
 ## Control & Diagnostics
 
 ```bash
-# 1. Check guard mode (Native C / Python), pause state, and recent clamp/deny events
+# 1. One-shot baseline (doctor + audit + status + ledger in ~8-11 ms)
+sh ~/.gemini/config/plugins/agy-tune/skills/agy-tune/scripts/run.sh check --workspace "$PWD" --since 7d --agent
+
+# 2. Guard status, instant pause/resume, and safe state cleanup
 npx -y agy-tune status
+npx -y agy-tune pause && npx -y agy-tune resume
+npx -y agy-tune doctor --workspace "$PWD" --clean-safe
 
-# 2. Pause or resume the read_file guard without restarting your session
-npx -y agy-tune pause
-npx -y agy-tune resume
+# 3. Opt-in ACP auto-compact (disabled by default for 0ms Stop overhead)
+npx -y agy-tune compact --dry-run
+npx -y agy-tune compact --enable   # or --disable
 
-# 3. Audit environment hygiene & practical floor headroom (zombie MCPs, prefix tokens, skills, hooks)
-npx -y agy-tune doctor --workspace "$PWD"
-
-# 4. Audit historical session context bloat, cache hit ratio, and period trends
-npx -y agy-tune audit --since 2026-11-01
-
-# 5. Run interleaved A/B benchmark with correctness gates (local guard or end-to-end `agy -p`)
-npx -y agy-tune bench guard --samples 7
-npx -y agy-tune bench agy --samples 3 --control-args "--effort low" --candidate-args "--effort medium"
-
-# 6. Record or inspect tuning experiments, negative results, and plateau detection
+# 4. Interleaved A/B benchmark & experiment ledger
+npx -y agy-tune bench guard --samples 20
 npx -y agy-tune ledger show
-npx -y agy-tune ledger add --lever "trim-heavy-desc" --verdict keep --delta-tokens -420 --reason "Trimmed 4 verbose SKILL.md descriptions"
 ```
-
-Inside Antigravity, you can also click the suggested prompts in the plugin panel or ask directly: *"Check agy-tune status"*, *"Pause agy-tune guard temporarily"*, or *"Audit and optimize my Antigravity setup with agy-tune"*.
 
 ---
 
@@ -113,41 +94,24 @@ Inside Antigravity, you can also click the suggested prompts in the plugin panel
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | Maximum allowed lines / slice span per `read_file` call |
-| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | Maximum allowed bytes per `read_file` call (covers both unbounded and sliced single-line minified files) |
-| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | Duplicate-read dedup window in seconds within the same session for unchanged files (`0` to disable; isolated by session ID and invalidated on `mtime`/`size` change) |
-| `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | Long-context image read circuit-breaker threshold in KB of `transcript.jsonl` (blocks direct main-session image `read_file` to protect prompt cache; `0` to disable) |
-| `AGY_CONTEXT_GUARD_MODE` | `clamp` | Oversized read handling: `clamp` (default, auto-clamps to 200 lines via Antigravity native `overwrite` and allows immediately, saving 1 retry turn) or `deny` (hard block) |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused` sentinel, dedup cache, `events.jsonl`, and `tuning-ledger.jsonl` (defaults to `PLUGIN_DATA`, then `$TMPDIR/agy-tune-data-<uid>`) |
-| `AGY_TUNE_LEDGER_FILE` | `<DATA_DIR>/tuning-ledger.jsonl` | Optional explicit path for the tuning experiment ledger JSONL file |
-| `AGY_HOME` | `~/.gemini` | Override diagnostics root directory for `doctor.py` and `audit_context_bloat.py` |
+| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | Maximum allowed bytes per `read_file` call (guards minified files) |
+| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | Same-session unchanged-file duplicate-read window in seconds (`0` to disable) |
+| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp` (default, native `overwrite` to 200 lines) or `deny` (hard block) |
+| `AGY_CMD_GUARD_DISABLE` | `0` | Set `1` to bypass `run_command` safety guard |
+| `AGY_AUTO_COMPACT` | `0` | Set `1` (plus `compact --enable`) to activate opt-in ACP auto-compact |
+| `AGY_POST_COMPACT_DISABLE` | `0` | Set `1` to disable one-shot post-compact workspace restore |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused`, binary dedup cache, `events.jsonl`, and `tuning-ledger.jsonl` |
+| `AGY_HOME` | `~/.gemini` | Override Antigravity config root for `doctor` and `audit` |
 
 ---
 
 ## Optional 3-Layer Stack
 
-| Layer | Tool | Role & Install |
+| Layer | Tool | Role |
 | :--- | :--- | :--- |
-| **Upstream Local Search** | [`argo-search`](https://github.com/taxueseek/argo) (`local-seek`) | `argo seek --outline` for structure, `--dot` for hidden dirs/symlinks, `--count` before reading. Install: `npx -y argo-search` |
-| **Midstream Read Guard & Audit** | **`agy-tune`** (this plugin) | `read_file` 250-line / 32 KB guard (~4.5 ms), instant pause/resume, anti-bloat rules, environment doctor & trend audit. Install: `npx -y agy-tune install` |
-| **Sidecar Shell Compression** | [`rtk`](https://github.com/rtk-ai/rtk) | Compresses noisy `run_command` shell output; operates on a disjoint tool set with zero conflict. |
-
----
-
-## Scope & Limitations
-
-- **Verified Platforms**: macOS (arm64) verified with C/Python parity unit tests, restricted `PATH=/usr/bin:/bin` smoke tests (`scripts/smoke.sh`), and live sessions; Linux compatible with POSIX shell and `flock`; Windows does not yet support the POSIX `run-guard.sh` entrypoint and `flock`.
-- **CLI vs Desktop**: `PreToolUse` guard and `rules/AGENTS.md` apply to both `agy` CLI and Antigravity Desktop. Desktop's built-in cloud-review allowlist may evolve across releases. `audit_context_bloat.py` scans `~/.gemini/antigravity-cli/brain/` session logs by default.
-- **Privacy**: 100% local and offline — zero network calls, zero extra LLM calls. `events.jsonl` stores only timestamps, actions, file basenames, and line ranges (never file contents) and rotates automatically at 256 KB.
-
----
-
-## Uninstall
-
-```bash
-npx -y agy-tune uninstall
-# Or via native agy CLI
-agy plugin disable agy-tune && agy plugin uninstall agy-tune
-```
+| **Upstream Local Search** | [`argo-search`](https://github.com/taxueseek/argo) (`local-seek`) | Locate exact files and line numbers before reading (`--outline`, `--count`). |
+| **Midstream Guard & Diagnostics** | **`agy-tune`** (this plugin) | `read_file` clamp/dedup, `run_command` safety guard, `SessionStart` snapshot, `post-compact` restore, native `doctor`/`audit`/`check`. |
+| **Sidecar Shell Compression** | [`rtk`](https://github.com/rtk-ai/rtk) | Compresses noisy `run_command` stdout/stderr. Coexists orthogonally with `agy-tune` `cmd-guard` on `PreToolUse (run_command)`. |
 
 ---
 
@@ -156,25 +120,23 @@ agy plugin disable agy-tune && agy plugin uninstall agy-tune
 ```text
 agy-tune/
 ├── package.json                 # npm manifest (npx -y agy-tune install)
-├── plugin.json                  # Antigravity native plugin manifest (with suggestedPrompts)
-├── hooks.json                   # PreToolUse & SessionStart hooks (relative paths)
-├── rules/AGENTS.md              # Anti-context-bloat rules (CLI + Desktop allowlist-aware)
+├── plugin.json                  # Antigravity native plugin manifest
+├── hooks.json                   # Unified agy-tune hooks + opt-in Stop hook (disabled by default)
+├── rules/AGENTS.md              # Anti-context-bloat rules (CLI + Desktop)
 ├── skills/agy-tune/
 │   ├── SKILL.md                 # Built-in diagnostics & hot-control skill
-│   └── scripts/run.py           # Self-locating entrypoint wrapper
+│   └── scripts/run.sh           # Zero-fork POSIX entrypoint (+ run.py compat shim)
 ├── scripts/
-│   ├── cli.js                   # Zero-dependency Node CLI (install/uninstall/status/pause/resume/doctor/audit)
-│   ├── run-guard.sh             # Zero-fork native C / Python router (restricted PATH safe)
-│   ├── build-native.sh          # Optional local C99 build script
-│   ├── context_guard.c          # Zero-dependency C99 guard (paused sentinel + flock + 256KB rotating log)
-│   ├── context_guard.py         # Pure stdlib Python fallback (behavior parity with C99)
-│   ├── control.py               # Runtime control plane (status / pause / resume)
-│   ├── doctor.py                # Environment diagnostics
-│   ├── audit_context_bloat.py   # Historical context bloat, cache hit & quota audit
-│   ├── session_start.py         # SessionStart cold-start micro-snapshot hook (<=1.2KB, 200ms timeout)
-│   └── smoke.sh                 # Restricted-PATH end-to-end smoke test
-├── tests/test_agy_tune.py       # C/Python parity, SSOT & control-plane unit tests
-└── docs/ARCHITECTURE.md         # First-principles architecture & benchmark report
+│   ├── context_guard.c          # Unified native C99 engine -> bin/agy-tune (symlink: bin/context-guard)
+│   ├── build-native.sh          # One-time -O3 -flto C99 build script
+│   ├── fallback.py              # Minimal 130-line Python fallback when no C compiler is present
+│   ├── auto_compact.py          # Opt-in ACP background compaction worker & hook toggle
+│   ├── bench.py                 # Interleaved A/B benchmark harness
+│   ├── cli.js                   # Zero-dependency npm/npx installer & thin dispatcher
+│   ├── pre-commit               # Fast deterministic verification gate (<1s)
+│   └── smoke.sh                 # Restricted-PATH (/usr/bin:/bin) end-to-end smoke test
+├── tests/test_agy_tune.py       # Native + fallback + protojson contract unit tests
+└── docs/ARCHITECTURE.md         # First-principles cost model & architecture
 ```
 
 ## License

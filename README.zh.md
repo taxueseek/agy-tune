@@ -2,154 +2,97 @@
 
 [English](README.md) | **中文** | [日本語](README.ja.md)
 
-**Antigravity（`agy` CLI 与桌面端）省流提速、热控守卫与环境体检插件**
+**面向 Google Antigravity（`agy` CLI 与 Desktop）的统一原生 C99（~2 ms）性能优化、省 Token、安全守卫与环境诊断插件。**
 
-*抑制上下文膨胀、将 `read_file` 守卫 Hook 压到约 4.5–7 ms 并支持免重启暂停与自查、规避桌面端云端审查卡顿，并离线体检 Antigravity 环境——零外部依赖。*
-
----
-
-## 工作原理
-
-```mermaid
-flowchart LR
-  Agent["Agent Session\n(CLI / Desktop)"] --> Rules["rules/AGENTS.md\n(CLI rg / Desktop Allowlist + Short Replies)"]
-  Agent --> Hook["PreToolUse: run-guard.sh\n(Zero-Fork Router)"]
-  Hook --> Pause{"paused sentinel?\n(<0.05ms stat)"}
-  Pause -- Yes --> Allow["allow"]
-  Pause -- No --> Guard["bin/context-guard (C99 ~7ms)\nfallback: context_guard.py"]
-  Guard -- "allow fast-path" --> Allow
-  Guard -- "clamp / deny / dedup" --> Log["PLUGIN_DATA/events.jsonl\n(256KB rotate)"]
-  User["User / Skill run.py"] --> Control["status / pause / resume\ndoctor / audit"]
-  Log --> Control
-```
-
-1. **软规则防膨胀（`rules/AGENTS.md`）**：先定位再 150–200 行切片读；在 CLI 优先 `rg -n`，在 Antigravity 桌面端优先内置免审只读白名单（`grep -rn`、`git ls-files` 配 `|`），跳过 2–3 秒云端审查；末轮结论先行、不贴大段代码。
-2. **毫秒级硬守卫（`PreToolUse` + `SessionStart` Hook）**：250 行与 32 KB 双上限、默认原生 `overwrite` 自动钳位至 200 行、非阻塞 `flock` 保护的 60 秒去重读缓存、长上下文读图熔断、`<0.05 ms` 无重启 `pause` 哨兵；`allow` 快路径零写盘，仅异常命中追加 256 KB 轮转日志供 `status` 秒级自证。
-3. **离线体检与趋势审计（`doctor.py` + `audit_context_bloat.py`）**：查假禁用 MCP 僵尸进程、静态前缀 Token、重复 Skill 与会话膨胀前后趋势对比。
+*消除上下文膨胀、修复冷启动首轮盲探、~2 ms 拦截大文件读取与高危命令、~8 ms 完成全套环境与会话诊断，零外部依赖。*
 
 ---
 
-## 实测效果
+## v1.4.0 核心改进
 
-基于 macOS (arm64) + `agy 1.5.14` 同题 A/B 对照实测（详参 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
+- **原生 C99 单核统一（`bin/agy-tune`）**：将 `doctor`、`ledger` 及新增的一键聚合命令 `check`（单进程完成 `doctor` + `audit` + `status` + `ledger`）全部原生化，4 项诊断工作流中位数从 **111.4 ms 降至 8.2 ms（提速 13.6 倍）**。
+- **脚本层瘦身 65%**：删除 7 个重复的 Python 与 Shell 镜像脚本（`context_guard.py`、`cmd_guard.py`、`session_start.py`、`audit_context_bloat.py`、`control.py`、`doctor.py`、`run-guard.sh`），收敛为单个 130 行 `scripts/fallback.py` 兜底 + 零 fork 入口 `skills/agy-tune/scripts/run.sh`。
+- **修复 `SessionStart` 协议契约**：严格输出 Antigravity `protojson` 要求的 `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`，彻底解决旧版 `{"systemMessage":...}` 100% 静默反序列化失败的问题，冷会话首轮省去 `ls` 与 `git status` 探测。
+- **零空转 Hook 治理**：将 `hooks.json` 的 5 个分散对象合并为 1 个活跃 `agy-tune` 组；默认关闭 `Stop` 自动压缩 Hook（未启用时 **0 ms/轮**，需用时执行 `compact --enable`）；`post-compact` 优先读取 stdin 的 `transcriptPath`（全面兼容 CLI、Antigravity 2.0 与 IDE），并用 `stat` 文件大小短路跳过每轮 64 KB 日志扫描。
+- **热路径微优化**：`read_file` 改单趟 `scan_file_lb` 扫描（clamp 时不再二次读盘）、定长二进制环形去重缓存 `read-cache-<uid>.bin`；`doctor` 新增幽灵插件与 `run_command` 多 Hook 叠加检测。
 
-| 维度 | 优化前 | 优化后 | 变化 |
+---
+
+## 实测对比（macOS arm64）
+
+| 指标 | 改进前 | 改进后（v1.4.0） | 变化 |
 | :--- | :--- | :--- | :--- |
-| 宽范围多文件排查峰值上下文 | 79.9k tokens | **44.2k tokens** | **-44.8%** |
-| 宽范围多文件排查新增输入 / 缓存读取 | 82.0k / 277.0k | **44.2k / 102.8k** | **-46.1% / -62.9%** |
-| 50 KB 单行 minified 文件 Hook 延迟（20 次中位） | 288.1 ms (Python) | **7.2 ms (Native C)** | **-97.5%（39.8x 提速）** |
-| `run-guard.sh` 零 fork 路由放行延迟（20 次中位 / p95） | 9.39 ms / 15.46 ms | **4.55 ms / 5.04 ms** | **-51.5% / -67.4%** |
-| 每会话假禁用 MCP 僵尸子进程 | 1 个 / 会话 | **0** | **清零** |
+| 4 项诊断工作流（`doctor`+`audit`+`status`+`ledger`） | 111.4 ms（`run.py` 4 次串行） | **8.2 ms**（直调 `bin/agy-tune check`） / **10.9 ms**（`run.sh`） | **提速 10.3x–13.6x** |
+| 环境体检（`doctor --workspace`） | 35.1 ms（`doctor.py`） | **8.6 ms**（`run.sh`） | **提速 4.1x** |
+| 守卫状态（`status`） | 15.6 ms（`run.py`） / 35.3 ms（`cli.js`） | **2.5 ms**（直调 C） / **5.7 ms**（`run.sh`） | **提速 2.7x–14.0x** |
+| `read_file` 守卫（交错 A/B，20 次采样） | 27.6 ms（Python） | **2.3 ms**（原生 C99） | **提速 12.0x（-91.7%）** |
+| 空转 `Stop` Hook（默认未开启自动压缩） | 4.0 ms/轮 | **0 ms/轮**（默认禁用，按需开启） | **彻底归零** |
+| 多文件探索峰值上下文（同题 A/B） | 79.9k tokens | **44.2k tokens** | **-44.8%** |
+| 非 C 脚本与测试代码量 | 2,942 行 | **1,024 行** | **-65.2%** |
 
 ---
 
-## 1 分钟安装
-
-### 方式一：通过 npm / npx 一键安装（推荐，自动编译原生 C 守卫并启用）
+## 快速安装
 
 ```bash
+# 推荐：一键安装插件、编译原生 C99 引擎并启用
 npx -y agy-tune install
-```
 
-### 方式二：一句话让 Antigravity 帮你安装
-
-直接把下面这句话发给 Antigravity：
-
-```text
-请帮我安装 Antigravity 完整插件 agy-tune（包含 rules、PreToolUse Hook 与 Skill）：运行 npx -y agy-tune install，装完后执行一次 status 与 doctor 确认原生 C 守卫已生效。
-```
-
-### 方式三：通过 `agy plugin install` 安装
-
-```bash
+# 或通过 Antigravity CLI 安装
 agy plugin install https://github.com/taxueseek/agy-tune
-# 可选：0.2 秒编译原生 C 二进制（不编译则自动走纯标准库 Python 3 兜底）
 ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 ```
 
-### 方式四：通过 `skills.sh` 轻量体验体检 Skill
-
-```bash
-npx skills add taxueseek/agy-tune
-```
-
-> 说明：仅通过 `skills.sh` 安装只会启用体检与控制 Skill；如需启用 `PreToolUse` 原生 C 守卫与 `rules/AGENTS.md`，请执行 `npx -y agy-tune install` 安装完整插件。
-
 ---
 
-## 日常运维与体检
+## 常用命令
 
 ```bash
-# 1. 秒级查看守卫模式（Native C / Python）、暂停态与最近拦截/钳位记录
+# 1. 一键全量基线体检（单进程完成 doctor + audit + status + ledger，~8-11 ms）
+sh ~/.gemini/config/plugins/agy-tune/skills/agy-tune/scripts/run.sh check --workspace "$PWD" --since 7d --agent
+
+# 2. 查看状态、免重启暂停/恢复守卫、安全清理历史日志与空崩溃日志
 npx -y agy-tune status
+npx -y agy-tune pause && npx -y agy-tune resume
+npx -y agy-tune doctor --workspace "$PWD" --clean-safe
 
-# 2. 无需重启会话，临时暂停 / 恢复 read_file 守卫
-npx -y agy-tune pause
-npx -y agy-tune resume
+# 3. 按需开启或关闭 ACP 自动压缩（默认关闭以保持 0 ms Stop 开销）
+npx -y agy-tune compact --dry-run
+npx -y agy-tune compact --enable   # 或 --disable
 
-# 3. 环境体检与实际下界余量（假禁用 MCP、静态前缀 Token、重复 Skills、Hook 状态）
-npx -y agy-tune doctor --workspace "$PWD"
-
-# 4. 审计历史会话上下文膨胀、工具输出占比与前后周期趋势
-npx -y agy-tune audit --since 2026-11-01
-
-# 5. 运行带正确性门控的交错 A/B 基准测试（本地守卫或端到端 `agy -p`）
-npx -y agy-tune bench guard --samples 7
-npx -y agy-tune bench agy --samples 3 --control-args "--effort low" --candidate-args "--effort medium"
-
-# 6. 记录或查看调优实验账本、负向结果与平台期检测
+# 4. 交错 A/B 基准测试与调优账本
+npx -y agy-tune bench guard --samples 20
 npx -y agy-tune ledger show
-npx -y agy-tune ledger add --lever "trim-heavy-desc" --verdict keep --delta-tokens -420 --reason "精简 4 个冗长 SKILL.md 描述"
 ```
-
-在 Antigravity 对话中也可直接点选插件面板的推荐提示词，或直接说「检查 agy-tune 状态」「暂时暂停 agy-tune 守卫」「用 agy-tune 检查并优化当前环境」。内置 Skill 通过自定位入口 `skills/agy-tune/scripts/run.py` 执行，不依赖固定安装目录。
 
 ---
 
-## 配置项
+## 环境变量
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数 / 切片跨度 |
-| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（覆盖无范围与带范围单行 minified 大文件） |
-| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同一会话内未修改文件同区间（或子区间）重复读取拦截窗口（秒，`0` 关闭；按会话 ID 隔离，文件 `mtime`/`size` 变更后自动放行） |
-| `AGY_CONTEXT_GUARD_IMAGE_KB` | `400` | 长上下文读图熔断阈值（`transcript.jsonl` 达该 KB 阈值后禁止主会话直接 `read_file` 图片，防 Prompt Cache 失效；`0` 关闭） |
-| `AGY_CONTEXT_GUARD_MODE` | `clamp` | 超行处理模式：`clamp`（默认，通过 Antigravity 原生 `overwrite` 自动钳位至 200 行并当场放行，省 1 轮重试推理）；`deny`（硬拦截） |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused` 哨兵、去重缓存、`events.jsonl` 与 `tuning-ledger.jsonl` 的落盘目录（默认依次取 `PLUGIN_DATA`、`$AGY_HOME/antigravity-cli/plugin_data/agy-tune`、`$TMPDIR/agy-tune-data-<uid>`） |
-| `AGY_TUNE_LEDGER_FILE` | `<DATA_DIR>/tuning-ledger.jsonl` | 显式指定调优实验账本 JSONL 文件路径 |
-| `AGY_SESSION_START_DISABLED` | `0` | 设为 `1` 可关闭 `SessionStart` 工作区快照注入 |
-| `AGY_HOME` | `~/.gemini` | 覆盖 `doctor.py` / `audit_context_bloat.py` 的诊断根目录 |
+| `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数或切片跨度 |
+| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（拦截压缩单行大文件） |
+| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同会话未变更文件的重复读去重窗口秒数（`0` 关闭） |
+| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为 200 行）或 `deny`（硬拦截） |
+| `AGY_CMD_GUARD_DISABLE` | `0` | 设为 `1` 跳过 `run_command` 安全守卫 |
+| `AGY_AUTO_COMPACT` | `0` | 设为 `1`（配合 `compact --enable`）启用原生 ACP 自动压缩 |
+| `AGY_POST_COMPACT_DISABLE` | `0` | 设为 `1` 关闭压缩后一次性工作区锚点恢复 |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused`、二进制去重缓存、`events.jsonl` 与 `tuning-ledger.jsonl` 目录 |
+| `AGY_HOME` | `~/.gemini` | 覆盖 `doctor` 与 `audit` 扫描的 Antigravity 配置根目录 |
 
 ---
 
-## 推荐三层协同组合（可选）
+## 生态协同（可选三层栈）
 
-| 层级 | 工具 | 职责与安装 |
+| 层级 | 工具 | 职责 |
 | :--- | :--- | :--- |
-| **上游本机精准定位** | [`argo-search`](https://github.com/taxueseek/argo) 内置 `local-seek` | `argo seek --outline` 抽大纲、`--dot` 穿透软链与隐藏目录、`--count` 先统计命中。安装：`npx -y argo-search` |
-| **中游读文件守卫与体检** | **`agy-tune`**（本插件） | `read_file` 250 行与 32 KB 硬守卫（~4.5 ms）、无重启热控、反膨胀规则、环境体检与趋势审计。安装：`npx -y agy-tune install` |
-| **旁路终端输出压缩** | [`rtk`](https://github.com/rtk-ai/rtk) | 压缩 `run_command` 终端输出噪音，与 `agy-tune` 作用于互斥工具，零冲突。 |
+| **上游本地检索** | [`argo-search`](https://github.com/taxueseek/argo)（`local-seek`） | 读取前精确定位文件与行号（`--outline`、`--count`）。 |
+| **中游守卫与诊断** | **`agy-tune`**（本插件） | `read_file` 裁剪与去重、`run_command` 高危拦截、`SessionStart` 快照、`post-compact` 恢复、原生 `doctor`/`audit`/`check`。 |
+| **旁路输出压缩** | [`rtk`](https://github.com/rtk-ai/rtk) | 压缩 `run_command` 冗长终端输出；与 `agy-tune` `cmd-guard` 同挂于 `PreToolUse (run_command)`，职责正交互补。 |
 
 ---
 
-## 兼容范围与局限
-
-- **已验证平台**：macOS (arm64) 已通过 C/Python 一致性单测、精简 `PATH=/usr/bin:/bin` 隔离冒烟（`scripts/smoke.sh`）与真实会话验证；Linux 兼容 POSIX Shell 与 `flock`；Windows 暂不支持 POSIX `run-guard.sh` 入口与 `flock` 锁。
-- **CLI 与桌面端差异**：`PreToolUse` 守卫与 `rules/AGENTS.md` 同时适用于 `agy` CLI 与 Antigravity 桌面端；桌面端存在内置云端审查白名单，规则已针对只读检索提示优先免审命令，但白名单随桌面版更新可能变化。`audit_context_bloat.py` 默认扫描 `~/.gemini/antigravity-cli/brain/` 会话日志。
-- **隐私与数据边界**：完全本地离线运行，零外部网络请求、零额外模型调用；`events.jsonl` 仅记录时间戳、动作、文件名 basename 与行号区间，不保存文件内容，且达 256 KB 自动轮转。
-
----
-
-## 卸载与回滚
-
-```bash
-npx -y agy-tune uninstall
-# 或使用 agy 原生命令
-agy plugin disable agy-tune && agy plugin uninstall agy-tune
-```
-
----
-
-## License
+## 许可证
 
 [MIT](LICENSE) © 2026 [taxueseek](https://github.com/taxueseek)

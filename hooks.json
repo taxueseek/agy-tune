@@ -1,61 +1,50 @@
 {
-  "agy-tune-context-guard": {
+  "agy-tune": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "[ -x ./bin/agy-tune ] && exec ./bin/agy-tune session-start || exec python3 ./scripts/fallback.py session-start",
+        "timeout": 3
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "read_file",
         "hooks": [
           {
             "type": "command",
-            "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard || exec ./scripts/run-guard.sh",
+            "command": "[ -x ./bin/agy-tune ] && exec ./bin/agy-tune guard || exec python3 ./scripts/fallback.py guard",
             "timeout": 5
           }
         ]
-      }
-    ]
-  },
-  "agy-tune-session-snapshot": {
-    "enabled": true,
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard session-start || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/session_start.py; done; printf '{}\\n'; }",
-        "timeout": 3
-      }
-    ]
-  },
-  "agy-tune-cmd-guard": {
-    "enabled": true,
-    "PreToolUse": [
+      },
       {
         "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard cmd-guard || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/cmd_guard.py; done; printf '{\"decision\":\"allow\"}\\n'; }",
+            "command": "[ -x ./bin/agy-tune ] && exec ./bin/agy-tune cmd-guard || exec python3 ./scripts/fallback.py cmd-guard",
             "timeout": 5
           }
         ]
       }
-    ]
-  },
-  "agy-tune-auto-compact": {
-    "enabled": true,
-    "Stop": [
-      {
-        "type": "command",
-        "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard stop-compact || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/auto_compact.py --stop-hook; done; printf '{}\\n'; }",
-        "timeout": 5
-      }
-    ]
-  },
-  "agy-tune-post-compact": {
-    "enabled": true,
+    ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "[ -x ./bin/context-guard ] && exec ./bin/context-guard post-compact || { for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do command -v \"$p\" >/dev/null 2>&1 && exec \"$p\" ./scripts/auto_compact.py --post-compact; done; printf '{}\\n'; }",
+        "command": "[ -x ./bin/agy-tune ] && exec ./bin/agy-tune post-compact || printf '{}\\n'",
         "timeout": 3
+      }
+    ]
+  },
+  "agy-tune-auto-compact": {
+    "enabled": false,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "[ -x ./bin/agy-tune ] && exec ./bin/agy-tune stop-compact || printf '{}\\n'",
+        "timeout": 5
       }
     ]
   }

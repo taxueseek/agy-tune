@@ -8,16 +8,15 @@ description: >-
 
 # AGY Tune — Diagnostics & Guard Control
 
-Use bundled `scripts/run.py` beside this file (`<RUN>`; never hardcode `~/.gemini/config/plugins/...`).
-Standalone mode: suggest `npx -y agy-tune install` to activate the native C engine and `rules/AGENTS.md`.
+Use bundled `scripts/run.sh` beside this file (`<RUN>`; zero-Python native C entrypoint, ~2.5–5 ms).
 
 ## Quick Commands
-- Guard control: `python3 <RUN> status|pause|resume [--json|--agent]`
-- Ledger: `python3 <RUN> ledger show|add [--json|--agent]`
-- Interleaved A/B bench: `python3 <RUN> bench guard|agy`
+- One-shot baseline: `sh <RUN> check --workspace "$PWD" --since 7d --agent`
+- Guard control: `sh <RUN> status|pause|resume [--json|--agent]`
+- Ledger / bench / compact: `sh <RUN> ledger show|add` | `bench guard|agy` | `compact --dry-run|--enable|--disable`
 
 ## Workflow
-1. **Baseline (Read-Only)**: Run `doctor --workspace "$PWD"`, `audit --since <7d> --top 10`, and `ledger show`. Stop if `at_practical_floor` with no HIGH/MEDIUM findings or `[PLATEAU]`.
-2. **Classify (MECE)**: Static prefix bloat (`AGENTS.md`, duplicate/heavy `SKILL.md`), prompt anti-patterns (boosters, verification rituals, reasoning scaffolds, mandatory sub-agent delegation, bloated rules), zombie MCPs (`"disabled": true`), hook latency (native C vs fallback, wildcard `*`), state hygiene (0-byte `crashes/*.log`).
-3. **Propose Reversible Plans**: Present Plan A (Surgical: quarantine fake-disabled MCPs, build native C) and Plan B (+ Prefix: archive duplicate/heavy skills to `.trash/`) with rollback commands; confirm before mutating outside scope.
-4. **Apply One Lever & Log**: Back up `~/.gemini/` edits to `*.bak-<YYYYMMDD>`, verify via `doctor`/`audit`/`bench`, then log `ledger add --lever <name> --verdict <keep|reject> --delta-tokens <n> --reason "<evidence>"`.
+1. **Baseline (Read-Only)**: Run `sh <RUN> check --workspace "$PWD" --since 7d --agent`. Stop if `at_practical_floor` with no HIGH/MEDIUM findings or `[PLATEAU]`.
+2. **Classify (MECE)**: Static prefix bloat (`AGENTS.md`, duplicate/heavy `SKILL.md`), prompt anti-patterns, zombie MCPs (`"disabled": true`), hook latency/overlap/wildcards, state hygiene (0-byte crashes, old logs, ghost plugins).
+3. **Propose Reversible Plans**: Present Plan A (Surgical: quarantine fake-disabled MCPs, rebuild native C, clean ghost configs) and Plan B (+ Prefix: archive duplicate/heavy skills to `.trash/`) with rollback commands; confirm before mutating outside scope.
+4. **Apply One Lever & Log**: Back up `~/.gemini/` edits to `*.bak-<YYYYMMDD>`, verify via `check`/`bench`, then log `sh <RUN> ledger add --lever <name> --verdict <keep|reject> --delta-tokens <n> --reason "<evidence>"`.

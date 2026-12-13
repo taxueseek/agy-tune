@@ -6,11 +6,9 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SCRIPT_DIR.parent
-if str(SCRIPT_DIR) not in sys.path: sys.path.insert(0, str(SCRIPT_DIR))
-import control  # noqa: E402
+NATIVE_BIN = PLUGIN_ROOT / "bin" / "agy-tune"
 
 def percentile(vals: list[float], p: float) -> float:
-    if not vals: raise ValueError("empty")
     o = sorted(vals)
     if len(o) == 1: return o[0]
     idx = (p / 100.0) * (len(o) - 1)
@@ -21,28 +19,23 @@ def parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in pairs or []:
         if "=" not in raw: raise ValueError(f"Invalid env pair '{raw}'")
-        k, v = raw.split("=", 1)
-        if not k.strip(): raise ValueError(f"Empty key in '{raw}'")
-        out[k.strip()] = v
+        k, v = raw.split("=", 1); out[k.strip()] = v
     return out
 
 def evaluate_interleaved(ctl1: float, cand: float, ctl2: float, *, lower_is_better: bool = True,
                          min_gain_pct: float = 3.0, gates_ok: bool = True, gate_failures: list[str] | None = None,
-                         max_regress_pct: float = 3.0, secondary_regressions: dict[str, float] | None = None) -> dict:
+                         max_regress_pct: float = 3.0) -> dict:
     avg = (ctl1 + ctl2) / 2.0
     gain = 0.0 if not avg else (((avg - cand) if lower_is_better else (cand - avg)) / avg * 100.0)
     beats = (cand < ctl1 and cand < ctl2) if lower_is_better else (cand > ctl1 and cand > ctl2)
     drift = (abs(ctl2 - ctl1) / avg * 100.0) if avg else 0.0
-    regs = {k: round(v, 2) for k, v in (secondary_regressions or {}).items() if v > max_regress_pct}
     if not gates_ok: verdict, rsn = "reject", f"Gate failed: {'; '.join((gate_failures or ['failed'])[:3])}"
-    elif regs: verdict, rsn = "reject", f"Secondary regression >{max_regress_pct}%: {regs}"
     elif not beats: verdict, rsn = "reject", f"Candidate ({cand:.2f}) did not beat both controls ({ctl1:.2f}, {ctl2:.2f})"
     elif gain < min_gain_pct: verdict, rsn = "reject", f"Gain {gain:.2f}% < {min_gain_pct:.1f}% threshold"
     elif drift > min_gain_pct and gain <= drift: verdict, rsn = "reject", f"Gain {gain:.2f}% <= control drift {drift:.1f}%"
     else: verdict, rsn = "keep", f"Beats both controls ({ctl1:.2f}, {ctl2:.2f} -> {cand:.2f}, gain {gain:+.2f}%, drift {drift:.1f}%)"
     return {"verdict": verdict, "reason": rsn, "beats_both_controls": beats, "control_avg": round(avg, 3),
-            "control_drift_pct": round(drift, 2), "gain_pct": round(gain, 2), "gates_ok": gates_ok,
-            "gate_failures": list(gate_failures or []), "secondary_regressions": regs}
+            "control_drift_pct": round(drift, 2), "gain_pct": round(gain, 2), "gates_ok": gates_ok, "gate_failures": list(gate_failures or [])}
 
 def _run_guard_arm(cmd: list[str], env_extra: dict[str, str], samples: int, fixtures: list[tuple[str, bytes, str]]) -> dict:
     lat, fails = [], []
@@ -50,8 +43,7 @@ def _run_guard_arm(cmd: list[str], env_extra: dict[str, str], samples: int, fixt
         env = {**os.environ, "AGY_CONTEXT_GUARD_DATA_DIR": td, "AGY_CONTEXT_GUARD_DEDUP_SEC": "0", **env_extra}
         for i in range(samples):
             nm, payload, exp = fixtures[i % len(fixtures)]
-            t0 = time.perf_counter()
-            p = subprocess.run(cmd, input=payload, capture_output=True, env=env)
+            t0 = time.perf_counter(); p = subprocess.run(cmd, input=payload, capture_output=True, env=env)
             lat.append((time.perf_counter() - t0) * 1000.0)
             if p.returncode != 0: fails.append(f"{nm}: rc={p.returncode}"); continue
             try: d = json.loads(p.stdout.decode("utf-8"))
@@ -62,9 +54,8 @@ def _run_guard_arm(cmd: list[str], env_extra: dict[str, str], samples: int, fixt
     return {"median_ms": round(statistics.median(lat), 3), "p95_ms": round(percentile(lat, 95), 3), "gates_ok": not fails, "gate_failures": fails[:5]}
 
 def cmd_bench_guard(a: argparse.Namespace) -> dict:
-    nbin = PLUGIN_ROOT / "bin" / "context-guard"
-    ctl_cmd = shlex.split(a.control_cmd) if a.control_cmd else [sys.executable, str(SCRIPT_DIR / "context_guard.py")]
-    cand_cmd = shlex.split(a.candidate_cmd) if a.candidate_cmd else ([str(nbin)] if nbin.is_file() else ctl_cmd)
+    ctl_cmd = shlex.split(a.control_cmd) if a.control_cmd else [sys.executable, str(SCRIPT_DIR / "fallback.py"), "guard"]
+    cand_cmd = shlex.split(a.candidate_cmd) if a.candidate_cmd else ([str(NATIVE_BIN)] if NATIVE_BIN.is_file() else ctl_cmd)
     c_env, k_env = parse_env_pairs(a.control_env), parse_env_pairs(a.candidate_env)
     with tempfile.TemporaryDirectory(prefix="agy-fix-") as td:
         tp = Path(td)
@@ -94,8 +85,7 @@ def _run_agy_arm(agy: str, prompt: str, extra: list[str], env_extra: dict[str, s
         if p.returncode != 0: fails.append(f"s{i}: rc={p.returncode}"); continue
         if rx and not re.search(rx, p.stdout): fails.append(f"s{i}: regex miss")
         try:
-            d = json.loads(p.stdout)
-            u = d.get("usage") or {}
+            u = json.loads(p.stdout).get("usage") or {}
             toks.append(int(u.get("input_tokens", 0)) + int(u.get("output_tokens", 0)))
         except Exception: toks.append(0)
     return {"median_ms": round(statistics.median(lats), 1), "median_tokens": int(statistics.median(toks)) if toks else 0, "gates_ok": not fails, "gate_failures": fails[:5]}
@@ -128,16 +118,13 @@ def main() -> int:
     a = ap.parse_args()
     rep = cmd_bench_guard(a) if a.mode == "guard" else cmd_bench_agy(a)
     ev = rep["evaluation"]
-    if not a.no_ledger:
+    if not a.no_ledger and NATIVE_BIN.is_file():
         dm = round(rep["candidate"]["median_ms"] - (rep["control_1"]["median_ms"] + rep["control_2"]["median_ms"]) / 2.0, 3)
-        control.append_ledger_entry(rep["lever"], ev["verdict"], ev["reason"], delta_ms=dm, source=f"bench:{a.mode}")
+        subprocess.run([str(NATIVE_BIN), "ledger", "add", "--lever", rep["lever"], "--verdict", ev["verdict"], "--reason", ev["reason"], "--delta-ms", str(dm), "--source", f"bench:{a.mode}"], capture_output=True)
     if a.aa: print(json.dumps({"lever": rep["lever"], "verdict": ev["verdict"], "gain_pct": ev["gain_pct"], "reason": ev["reason"]}, separators=(",", ":")))
     elif a.aj: print(json.dumps(rep, indent=2, ensure_ascii=False))
-    elif a.markdown:
-        print(f"| Arm | Median ms | Gates |\n|---|---:|:---:|\n| control_1 | {rep['control_1']['median_ms']} | {rep['control_1']['gates_ok']} |\n| candidate | {rep['candidate']['median_ms']} | {rep['candidate']['gates_ok']} |\n| control_2 | {rep['control_2']['median_ms']} | {rep['control_2']['gates_ok']} |\n\nVerdict: **{ev['verdict'].upper()}** — {ev['reason']}")
-    else:
-        print(f"AGY Tune Bench ({a.mode}): [{ev['verdict'].upper()}] {ev['reason']}")
-        print(f"  control_1={rep['control_1']['median_ms']}ms | candidate={rep['candidate']['median_ms']}ms | control_2={rep['control_2']['median_ms']}ms")
+    elif a.markdown: print(f"| Arm | Median ms | Gates |\n|---|---:|:---:|\n| control_1 | {rep['control_1']['median_ms']} | {rep['control_1']['gates_ok']} |\n| candidate | {rep['candidate']['median_ms']} | {rep['candidate']['gates_ok']} |\n| control_2 | {rep['control_2']['median_ms']} | {rep['control_2']['gates_ok']} |\n\nVerdict: **{ev['verdict'].upper()}** — {ev['reason']}")
+    else: print(f"AGY Tune Bench ({a.mode}): [{ev['verdict'].upper()}] {ev['reason']}\n  control_1={rep['control_1']['median_ms']}ms | candidate={rep['candidate']['median_ms']}ms | control_2={rep['control_2']['median_ms']}ms")
     return 0 if ev["verdict"] == "keep" else 1
 
 if __name__ == "__main__":

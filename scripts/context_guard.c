@@ -1,9 +1,10 @@
-/* agy-tune unified native C99 engine: guard | cmd-guard | stop-compact | post-compact | session-start | audit | status | pause | resume */
+/* agy-tune unified native C99 engine: guard | cmd-guard | stop-compact | post-compact | session-start | audit | doctor | ledger | check | status | pause | resume */
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,14 +19,14 @@
 #define DEF_CLAMP_LINES 200
 #define DEF_MAX_BYTES 32768
 #define DEF_DEDUP_SEC 60
-#define DEF_IMAGE_KB 400
 #define EVENT_ROTATE_BYTES 262144
 #define MAX_CACHE_ENTRIES 64
 #define SNAP_MAX_BYTES 800
 #define AUDIT_CACHE_MAGIC 0x41475931u
+#define DEDUP_BIN_MAGIC 0x41474432u
 
-static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
 static const char *const BIN_EXTS[] = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL};
+static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
 static const char *const SKIP_DIRS[] = {".git",".hg",".svn","node_modules","dist","build","__pycache__",".venv","venv",".next",".nuxt","target",".cache","coverage",".trash",".pytest_cache",".mypy_cache",".ruff_cache",NULL};
 
 static long env_long(const char *k, long def, long minv) {
@@ -197,53 +198,59 @@ static void emit_clamp(const char *bn, long s, long e, const char *rsn) {
     printf("{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n", s, e);
 }
 
+typedef struct { uint32_t magic, count; CacheEnt ents[MAX_CACHE_ENTRIES]; } DedupFile;
+
 static bool check_dedup(const char *sess, const char *path, long s, long e, long long mt, long long sz, long win, long *ds, long *de, long long *age) {
     if (win <= 0) return false;
     char cp[4160]; const char *ov = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
     if (ov && *ov) snprintf(cp, sizeof(cp), "%s", ov);
-    else { char sd[4096], fn[64]; get_state_dir(sd, sizeof(sd), true); snprintf(fn, sizeof(fn), "read-cache-%lu.tsv", (unsigned long)getuid()); join_path(cp, sizeof(cp), sd, fn); }
+    else { char sd[4096], fn[64]; get_state_dir(sd, sizeof(sd), true); snprintf(fn, sizeof(fn), "read-cache-%lu.bin", (unsigned long)getuid()); join_path(cp, sizeof(cp), sd, fn); }
     int fd = open(cp, O_RDWR | O_CREAT, 0600); if (fd < 0) return false;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return false; }
-    CacheEnt ents[MAX_CACHE_ENTRIES + 1]; int n = 0; long long now = (long long)time(NULL);
-    FILE *fp = fdopen(dup(fd), "r");
-    if (fp) {
-        char ln[2048];
-        while (fgets(ln, sizeof(ln), fp) && n < MAX_CACHE_ENTRIES) {
-            CacheEnt ce;
-            if (sscanf(ln, "%lld\t%95[^\t]\t%ld\t%ld\t%lld\t%lld\t%1023[^\n]", &ce.ts, ce.sess, &ce.s, &ce.e, &ce.mtime, &ce.size, ce.path) == 7
-                && now - ce.ts <= win && now >= ce.ts - 5) ents[n++] = ce;
+    DedupFile df; memset(&df, 0, sizeof(df));
+    ssize_t rd = pread(fd, &df, sizeof(df), 0);
+    int n = 0; long long now = (long long)time(NULL);
+    if (rd >= (ssize_t)(2 * sizeof(uint32_t)) && df.magic == DEDUP_BIN_MAGIC) {
+        int raw_n = (int)(df.count < MAX_CACHE_ENTRIES ? df.count : MAX_CACHE_ENTRIES);
+        for (int i = 0; i < raw_n; i++) {
+            CacheEnt *ce = &df.ents[i];
+            if (now - ce->ts <= win && now >= ce->ts - 5) {
+                if (n != i) df.ents[n] = *ce;
+                n++;
+            }
         }
-        fclose(fp);
     }
     bool hit = false;
     for (int i = n - 1; i >= 0; i--) {
-        if (!strcmp(ents[i].sess, sess) && !strcmp(ents[i].path, path) && ents[i].mtime == mt && ents[i].size == sz && ents[i].s <= s && ents[i].e >= e) {
-            *ds = ents[i].s; *de = ents[i].e; *age = now >= ents[i].ts ? now - ents[i].ts : 0; hit = true; break;
+        if (!strcmp(df.ents[i].sess, sess) && !strcmp(df.ents[i].path, path) && df.ents[i].mtime == mt && df.ents[i].size == sz && df.ents[i].s <= s && df.ents[i].e >= e) {
+            *ds = df.ents[i].s; *de = df.ents[i].e; *age = now >= df.ents[i].ts ? now - df.ents[i].ts : 0; hit = true; break;
         }
     }
     if (!hit) {
-        if (n >= MAX_CACHE_ENTRIES) { memmove(ents, ents + 1, (MAX_CACHE_ENTRIES - 1) * sizeof(CacheEnt)); n = MAX_CACHE_ENTRIES - 1; }
-        CacheEnt *ce = &ents[n++]; ce->ts = now; ce->s = s; ce->e = e; ce->mtime = mt; ce->size = sz;
+        if (n >= MAX_CACHE_ENTRIES) { memmove(df.ents, df.ents + 1, (MAX_CACHE_ENTRIES - 1) * sizeof(CacheEnt)); n = MAX_CACHE_ENTRIES - 1; }
+        CacheEnt *ce = &df.ents[n++]; memset(ce, 0, sizeof(*ce));
+        ce->ts = now; ce->s = s; ce->e = e; ce->mtime = mt; ce->size = sz;
         snprintf(ce->sess, sizeof(ce->sess), "%s", sess); snprintf(ce->path, sizeof(ce->path), "%s", path);
-        if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0) {
-            FILE *wfp = fdopen(dup(fd), "w");
-            if (wfp) { for (int i = 0; i < n; i++) fprintf(wfp, "%lld\t%s\t%ld\t%ld\t%lld\t%lld\t%s\n", ents[i].ts, ents[i].sess, ents[i].s, ents[i].e, ents[i].mtime, ents[i].size, ents[i].path); fclose(wfp); }
-        }
+        df.magic = DEDUP_BIN_MAGIC; df.count = (uint32_t)n;
+        ssize_t wr = pwrite(fd, &df, 2 * sizeof(uint32_t) + (size_t)n * sizeof(CacheEnt), 0); (void)wr;
     }
     flock(fd, LOCK_UN); close(fd); return hit;
 }
 
-static void scan_file_lb(const char *path, long stop_l, long stop_b, long *ol, long *ob) {
-    *ol = *ob = 0; int fd = open(path, O_RDONLY); if (fd < 0) return;
-    char b[32768]; long l = 0, by = 0; int lnl = 1; ssize_t r;
+static void scan_file_lb(const char *path, long stop_l, long stop_b, long cl_span, long *ol, long *ob, long *ocl_b) {
+    *ol = *ob = *ocl_b = 0; int fd = open(path, O_RDONLY); if (fd < 0) return;
+    char b[32768]; long l = 0, by = 0, cb = 0; int lnl = 1; ssize_t r;
     while ((r = read(fd, b, sizeof(b))) > 0) {
-        by += (long)r;
-        for (ssize_t i = 0; i < r; i++) if (b[i] == '\n') l++;
+        for (ssize_t i = 0; i < r; i++) {
+            by++;
+            if (l < cl_span) cb++;
+            if (b[i] == '\n') l++;
+        }
         lnl = (b[r - 1] == '\n');
-        if (l > stop_l && by > stop_b) break;
+        if (l > stop_l && by > stop_b && l >= cl_span) break;
     }
     if (by > 0 && !lnl) l++;
-    close(fd); *ol = l; *ob = by;
+    close(fd); *ol = l; *ob = by; *ocl_b = cb;
 }
 
 static long range_bytes_cap(const char *path, long s, long e, long cap) {
@@ -279,28 +286,19 @@ static int cmd_guard(void) {
     const char *pv = jobj_get(args, "Path"); if (!pv) pv = jobj_get(args, "path");
     if (!jval_str(pv, path, sizeof(path)) || !path[0]) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
 
-    long s_l = 0, e_l = 0, b_off = 0, ctx_t = 0;
+    long s_l = 0, e_l = 0, b_off = 0;
     bool hs = jval_long(jobj_get(args, "StartLine"), &s_l) || jval_long(jobj_get(args, "start_line"), &s_l);
     bool he = jval_long(jobj_get(args, "EndLine"), &e_l) || jval_long(jobj_get(args, "end_line"), &e_l);
     bool hb = jval_long(jobj_get(args, "ByteOffset"), &b_off) || jval_long(jobj_get(args, "byte_offset"), &b_off);
-    if (!jval_long(jobj_get(raw, "contextTokens"), &ctx_t)) jval_long(jobj_get(raw, "context_tokens"), &ctx_t);
     if (raw != sbuf) free(raw);
 
     struct stat st; if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { puts("{\"decision\":\"allow\"}"); return 0; }
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1);
     long mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
     long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0);
-    long ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
     const char *me = getenv("AGY_CONTEXT_GUARD_MODE"); bool clamp = !(me && !strcasecmp(me, "deny"));
     const char *bn = base_name(path); char msg[1600];
 
-    if (has_ext(path, IMG_EXTS)) {
-        if (ik > 0 && ctx_t >= 120000 && (long long)st.st_size > (long long)ik * 1024) {
-            snprintf(msg, sizeof(msg), "context-guard: blocked %lldKB image %s at %ldk ctx (>%ldKB). Next: delegate to subagent.", (long long)st.st_size/1024, bn, ctx_t/1000, ik);
-            emit_deny("deny", bn, 0, 0, msg); return 0;
-        }
-        puts("{\"decision\":\"allow\"}"); return 0;
-    }
     if (has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
     if ((hs && s_l <= 0) || (he && e_l <= 0) || (hs && he && s_l > e_l)) {
         snprintf(msg, sizeof(msg), "context-guard: invalid range %ld-%ld for %s. Next: use 1-based StartLine<=EndLine.", s_l, e_l, bn);
@@ -309,9 +307,9 @@ static int cmd_guard(void) {
 
     long eff_s = hs ? s_l : 1, eff_e = e_l, cl_span = DEF_CLAMP_LINES < ml ? DEF_CLAMP_LINES : ml;
     if (!hb && !hs && !he) {
-        long fl = 0, fb = 0; scan_file_lb(path, ml, mb, &fl, &fb);
+        long fl = 0, fb = 0, cl_b = 0; scan_file_lb(path, ml, mb, cl_span, &fl, &fb, &cl_b);
         if (fl > ml) {
-            if (clamp && range_bytes_cap(path, 1, cl_span, mb) <= mb) { emit_clamp(bn, 1, cl_span, "clamped unbounded read"); return 0; }
+            if (clamp && cl_b <= mb) { emit_clamp(bn, 1, cl_span, "clamped unbounded read"); return 0; }
             snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.", bn, ml);
             emit_deny("deny", bn, 1, fl, msg); return 0;
         }
@@ -458,7 +456,7 @@ static int cmd_session_start(void) {
         }
     }
     if (pos > SNAP_MAX_BYTES) { pos = SNAP_MAX_BYTES - 16; while (pos > 0 && ((unsigned char)out[pos] & 0xC0) == 0x80) pos--; strcpy(out + pos, "\n...(truncated)"); }
-    fputs("{\"systemMessage\":\"", stdout); fprint_jstr(stdout, out, SNAP_MAX_BYTES); puts("\"}");
+    fputs("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"", stdout); fprint_jstr(stdout, out, SNAP_MAX_BYTES); puts("\"}}]}");
     return 0;
 }
 
@@ -501,7 +499,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     int shown = (tail <= 0) ? 0 : (rcnt < rcap ? rcnt : rcap), si = rcnt > rcap ? rcnt - rcap : 0;
     const char *mode = getenv("AGY_CONTEXT_GUARD_MODE"); if (!mode || !*mode) mode = "clamp";
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
-    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0), ik = env_long("AGY_CONTEXT_GUARD_IMAGE_KB", DEF_IMAGE_KB, 0);
+    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0);
     if (aa) {
         printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"", paused?"paused":"active");
         fprint_jstr(stdout, mode, 64);
@@ -515,8 +513,8 @@ static int cmd_status(int tail, bool aj, bool aa) {
         fprint_jstr(stdout, sd, 4096);
         printf("\",\"config\":{\"mode\":\"");
         fprint_jstr(stdout, mode, 64);
-        printf("\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"image_kb\":%ld,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
-               ml, mb, ds, ik,
+        printf("\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
+               ml, mb, ds,
                env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", env_truthy("AGY_AUTO_COMPACT")?"true":"false",
                env_truthy("AGY_POST_COMPACT_DISABLE")?"false":"true",
                cc, cd, cu, ccd, cca, ccp, cpc);
@@ -624,7 +622,7 @@ static bool analyze_transcript(const char *fp, const char *cid, long long mt, lo
                                 else if (path[0] && !has_ext(path, BIN_EXTS)) {
                                     struct stat fst;
                                     if (stat(path, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 200) {
-                                        long fl = 0, fb = 0; scan_file_lb(path, 200, 1000000, &fl, &fb); if (fl > 200) r->unb200++;
+                                        long fl = 0, fb = 0, clb = 0; scan_file_lb(path, 200, 1000000, 0, &fl, &fb, &clb); if (fl > 200) r->unb200++;
                                     }
                                 }
                             } else if (!strcmp(tnm,"run_command")) {
@@ -1088,11 +1086,12 @@ static int cmd_stop_compact(const char *argv0) {
 
     char sbuf[16384]; size_t rlen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &rlen);
     if (!rlen) { puts("{}"); if (raw != sbuf) free(raw); return 0; }
-    char cid[128] = "", last_in[256] = "", term_rsn[64] = "";
+    char cid[128] = "", last_in[256] = "", term_rsn[64] = "", tp[4200] = "";
     bool fully_idle = true, cont_active = false;
     jval_str(jobj_get(raw, "conversationId"), cid, sizeof(cid));
     jval_str(jobj_get(raw, "lastUserInput"), last_in, sizeof(last_in));
     jval_str(jobj_get(raw, "terminationReason"), term_rsn, sizeof(term_rsn));
+    jval_str(jobj_get(raw, "transcriptPath"), tp, sizeof(tp));
     jval_bool(jobj_get(raw, "fullyIdle"), &fully_idle);
     jval_bool(jobj_get(raw, "continuationActive"), &cont_active);
     if (raw != sbuf) free(raw);
@@ -1110,10 +1109,10 @@ static int cmd_stop_compact(const char *argv0) {
     if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
     const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
     if (!app || !*app) app = "antigravity-cli";
-    char gdir[4096], tp[4200];
+    char gdir[4096];
     if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
     else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
-    snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
+    if (!tp[0]) snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
 
     FILE *f = fopen(tp, "rb");
     if (!f) { puts("{}"); return 0; }
@@ -1223,28 +1222,45 @@ static int cmd_post_compact(void) {
         puts("{}"); return 0;
     }
 
-    char cid[128] = "", cwd[4096] = "";
+    char cid[128] = "", cwd[4096] = "", tp[4200] = "";
     const char *cv = jobj_get(raw, "conversationId"); if (!cv) cv = jobj_get(raw, "session_id");
     jval_str(cv, cid, sizeof(cid));
+    jval_str(jobj_get(raw, "transcriptPath"), tp, sizeof(tp));
     const char *ws = jobj_get(raw, "workspacePaths"); if (!ws) ws = jobj_get(raw, "workspace_paths");
     if (ws && *ws == '[') jval_str(skip_ws(ws + 1), cwd, sizeof(cwd));
     if (!cwd[0]) jval_str(jobj_get(raw, "cwd"), cwd, sizeof(cwd));
     if (raw != sbuf) free(raw);
     if (!cid[0]) { puts("{}"); return 0; }
 
-    const char *gh = getenv("AGY_HOME");
-    if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
-    const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
-    if (!app || !*app) app = "antigravity-cli";
-    char gdir[4096], tp[4200];
-    if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
-    else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
-    snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
+    if (!tp[0]) {
+        const char *gh = getenv("AGY_HOME");
+        if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
+        const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
+        if (!app || !*app) app = "antigravity-cli";
+        char gdir[4096];
+        if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
+        else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
+        snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
+    }
+
+    struct stat tpst;
+    if (stat(tp, &tpst) != 0 || tpst.st_size <= 0) { puts("{}"); return 0; }
+    long long fsz_ll = (long long)tpst.st_size;
+
+    char scid[80], sfile[4224];
+    sanitize_cid(cid, scid, sizeof(scid));
+    snprintf(sfile, sizeof(sfile), "%s/restore-%s.step", sd, scid);
+    long prev_step = 0; long long prev_sz = -1;
+    FILE *sf = fopen(sfile, "r");
+    if (sf) {
+        int nf = fscanf(sf, "%ld %lld", &prev_step, &prev_sz);
+        fclose(sf);
+        if (nf == 2 && prev_sz == fsz_ll) { puts("{}"); return 0; }
+    }
 
     FILE *f = fopen(tp, "rb");
     if (!f) { puts("{}"); return 0; }
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
+    long fsz = (long)fsz_ll;
     long off = fsz > 65536 ? fsz - 65536 : 0;
     fseek(f, off, SEEK_SET);
     size_t want = (size_t)(fsz - off);
@@ -1277,18 +1293,11 @@ static int cmd_post_compact(void) {
         end = start;
     }
     free(buf);
-    if (ckpt_step <= 0) { fclose(f); puts("{}"); return 0; }
-
-    char scid[80], sfile[4224];
-    sanitize_cid(cid, scid, sizeof(scid));
-    snprintf(sfile, sizeof(sfile), "%s/restore-%s.step", sd, scid);
-    FILE *sf = fopen(sfile, "r");
-    if (sf) {
-        long prev_step = 0;
-        if (fscanf(sf, "%ld", &prev_step) == 1 && prev_step >= ckpt_step) {
-            fclose(sf); fclose(f); puts("{}"); return 0;
-        }
-        fclose(sf);
+    if (ckpt_step <= 0 || (prev_step > 0 && prev_step >= ckpt_step)) {
+        fclose(f);
+        get_state_dir(sd, sizeof(sd), true);
+        sf = fopen(sfile, "w"); if (sf) { fprintf(sf, "%ld %lld\n", prev_step, fsz_ll); fclose(sf); }
+        puts("{}"); return 0;
     }
 
     /* Scan up to 256 KB before CHECKPOINT for recent existing edited/read files */
@@ -1359,10 +1368,10 @@ static int cmd_post_compact(void) {
     char br[128] = "";
     if (cwd[0]) read_git_branch(cwd, br, sizeof(br));
 
-    /* Persist one-shot step marker */
+    /* Persist one-shot step + transcript size marker */
     get_state_dir(sd, sizeof(sd), true);
     sf = fopen(sfile, "w");
-    if (sf) { fprintf(sf, "%ld\n", ckpt_step); fclose(sf); }
+    if (sf) { fprintf(sf, "%ld %lld\n", ckpt_step, fsz_ll); fclose(sf); }
 
     if (rcnt == 0 && !br[0]) { puts("{}"); return 0; }
 
@@ -1388,6 +1397,695 @@ static int cmd_post_compact(void) {
     return 0;
 }
 
+/* ==== 8. NATIVE EXPERIMENT LEDGER (ledger show | add) ==== */
+static void get_ledger_path(char *out, size_t cap, bool create) {
+    const char *ov = getenv("AGY_TUNE_LEDGER_FILE");
+    if (ov && *ov) { snprintf(out, cap, "%s", ov); return; }
+    char sd[4096]; get_state_dir(sd, sizeof(sd), create);
+    join_path(out, cap, sd, "tuning-ledger.jsonl");
+}
+
+static int cmd_ledger(int argc, char **argv) {
+    if (argc < 1) { fprintf(stderr, "Usage: agy-tune ledger <show|add> [args...]\n"); return 2; }
+    if (!strcmp(argv[0], "add")) {
+        const char *lever = NULL, *verdict = NULL, *reason = NULL, *src = "manual";
+        bool has_dt = false, has_dm = false, aj = false; long dt = 0; double dm = 0.0;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--lever") && i+1 < argc) lever = argv[++i];
+            else if (!strcmp(argv[i], "--verdict") && i+1 < argc) verdict = argv[++i];
+            else if (!strcmp(argv[i], "--reason") && i+1 < argc) reason = argv[++i];
+            else if (!strcmp(argv[i], "--source") && i+1 < argc) src = argv[++i];
+            else if (!strcmp(argv[i], "--delta-tokens") && i+1 < argc) { has_dt = true; dt = atol(argv[++i]); }
+            else if (!strcmp(argv[i], "--delta-ms") && i+1 < argc) { has_dm = true; dm = atof(argv[++i]); }
+            else if (!strcmp(argv[i], "--metric") && i+1 < argc) { i++; }
+            else if (!strcmp(argv[i], "--json")) aj = true;
+        }
+        if (!lever || !*lever || !reason || !*reason || !verdict ||
+            (strcmp(verdict,"keep") && strcmp(verdict,"reject") && strcmp(verdict,"baseline"))) {
+            fprintf(stderr, "agy-tune ledger: invalid --lever/--verdict/--reason\n"); return 2;
+        }
+        char lp[4160]; get_ledger_path(lp, sizeof(lp), true);
+        time_t now = time(NULL); struct tm tm_l; localtime_r(&now, &tm_l);
+        char iso[40]; strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S%z", &tm_l);
+        char rec[2048]; int pos = snprintf(rec, sizeof(rec), "{\"ts\":%lld,\"iso\":\"%s\",\"lever\":\"", (long long)now, iso);
+        FILE *f = fopen(lp, "a");
+        if (!f) { fprintf(stderr, "agy-tune ledger: cannot write %s\n", lp); return 1; }
+        fputs(rec, f); fprint_jstr(f, lever, 128); fputs("\",\"verdict\":\"", f); fputs(verdict, f);
+        fputs("\",\"reason\":\"", f); fprint_jstr(f, reason, 512); fputs("\",\"source\":\"", f); fprint_jstr(f, src, 64); fputc('"', f);
+        if (has_dt) fprintf(f, ",\"delta_tokens\":%ld", dt);
+        if (has_dm) fprintf(f, ",\"delta_ms\":%.3f", dm);
+        fputs("}\n", f); fclose(f); (void)pos;
+        if (aj) {
+            fputs("{\"path\":\"", stdout); fprint_jstr(stdout, lp, 4096);
+            fputs("\",\"entry\":{\"verdict\":\"", stdout); fputs(verdict, stdout);
+            fputs("\",\"lever\":\"", stdout); fprint_jstr(stdout, lever, 128); puts("\"}}");
+        } else printf("agy-tune ledger: recorded [%s] %s -> %s\n", verdict, lever, lp);
+        return 0;
+    }
+    if (!strcmp(argv[0], "show")) {
+        int tail = 20; bool aj = false, aa = false;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--tail") && i+1 < argc) tail = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--json")) aj = true;
+            else if (!strcmp(argv[i], "--agent")) aa = true;
+        }
+        char lp[4160]; get_ledger_path(lp, sizeof(lp), false);
+        typedef struct { char raw[1024], iso[32], verd[16], lev[128], rsn[256]; } LEnt;
+        LEnt *ents = NULL; size_t n = 0, cap = 0;
+        FILE *f = fopen(lp, "r");
+        if (f) {
+            char ln[2048];
+            while (fgets(ln, sizeof(ln), f)) {
+                char *p = ln; while (*p && isspace((unsigned char)*p)) p++;
+                if (*p != '{') continue;
+                size_t l = strlen(p); while (l && (p[l-1]=='\n' || p[l-1]=='\r')) p[--l] = '\0';
+                if (n >= cap) { cap = cap ? cap * 2 : 32; ents = realloc(ents, cap * sizeof(LEnt)); }
+                LEnt *e = &ents[n++]; memset(e, 0, sizeof(*e));
+                snprintf(e->raw, sizeof(e->raw), "%s", p);
+                jval_str(jobj_get(p, "iso"), e->iso, sizeof(e->iso));
+                jval_str(jobj_get(p, "verdict"), e->verd, sizeof(e->verd));
+                jval_str(jobj_get(p, "lever"), e->lev, sizeof(e->lev));
+                jval_str(jobj_get(p, "reason"), e->rsn, sizeof(e->rsn));
+            }
+            fclose(f);
+        }
+        int kept = 0, rej = 0, crej = 0, tot = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!strcmp(ents[i].verd, "keep")) { kept++; tot++; crej = 0; }
+            else if (!strcmp(ents[i].verd, "reject")) { rej++; tot++; crej++; }
+        }
+        bool plateau = (crej >= 3);
+        size_t start = (tail > 0 && n > (size_t)tail) ? n - (size_t)tail : 0;
+        if (aa) {
+            size_t as = (n - start > 5) ? n - 5 : start;
+            fputs("{\"path\":\"", stdout); fprint_jstr(stdout, lp, 4096);
+            printf("\",\"summary\":{\"plateau\":%s,\"window\":3,\"consecutive_rejects\":%d,\"total_experiments\":%d,\"kept\":%d,\"rejected\":%d},\"recent\":[",
+                   plateau?"true":"false", crej, tot, kept, rej);
+            for (size_t i = as; i < n; i++) printf("%s%s", i>as?",":"", ents[i].raw);
+            puts("]}");
+        } else if (aj) {
+            fputs("{\"path\":\"", stdout); fprint_jstr(stdout, lp, 4096);
+            printf("\",\"summary\":{\"plateau\":%s,\"window\":3,\"consecutive_rejects\":%d,\"total_experiments\":%d,\"kept\":%d,\"rejected\":%d},\"entries\":[",
+                   plateau?"true":"false", crej, tot, kept, rej);
+            for (size_t i = start; i < n; i++) printf("%s%s", i>start?",":"", ents[i].raw);
+            puts("]}");
+        } else {
+            printf("AGY Tune Experiment Ledger (%s)\n  Experiments: %d (keep=%d, reject=%d, consecutive_rejects=%d)\n", lp, tot, kept, rej, crej);
+            if (plateau) puts("  [PLATEAU] Last 3 levers rejected; pick a structural lever.");
+            for (size_t i = start; i < n; i++) printf("  [%.19s] %-8s %s — %s\n", ents[i].iso, ents[i].verd, ents[i].lev, ents[i].rsn);
+        }
+        free(ents); return 0;
+    }
+    fprintf(stderr, "agy-tune ledger: unknown subcommand '%s'\n", argv[0]); return 2;
+}
+
+/* ==== 9. NATIVE ENVIRONMENT DOCTOR & FLOORS ANALYZER (~3ms) ==== */
+typedef struct { char sev[8], cat[16], risk[16], msg[256], fix[256]; int tok, ms; } Finding;
+typedef struct { char name[96], src[64], real[512]; int tok, bytes; } SkillEnt;
+typedef struct { char name[96], kind[24], kept[64], dup[64]; int tok; } DupSkill;
+typedef struct { char path[512]; int boost, rit, scaf, sub, tok; } FlagRule;
+
+static int est_tokens_str(const char *s) {
+    long cjk = 0, other = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        if (*p < 0x80) { other++; p++; }
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { other++; p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            unsigned cp = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            if (cp >= 0x4E00 && cp <= 0x9FFF) cjk++; else other++;
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { other++; p += 4; }
+        else { other++; p++; }
+    }
+    return (int)(cjk * 0.75 + other * 0.28);
+}
+
+static char *read_file_all(const char *path, size_t max_b, size_t *olen) {
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    if ((size_t)sz > max_b) sz = (long)max_b;
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)sz + 1); if (!b) { fclose(f); return NULL; }
+    size_t g = fread(b, 1, (size_t)sz, f); b[g] = '\0'; fclose(f);
+    if (olen) *olen = g;
+    return b;
+}
+
+static int count_word_ci(const char *s, const char *w, bool cs) {
+    size_t wl = strlen(w); int cnt = 0;
+    for (const char *p = s; *p; p++) {
+        bool match = cs ? !strncmp(p, w, wl) : !strncasecmp(p, w, wl);
+        if (match) {
+            bool lb = (p == s) || !is_wch(p[-1]);
+            bool rb = !p[wl] || !is_wch(p[wl]);
+            if (lb && rb) { cnt++; p += wl - 1; }
+        }
+    }
+    return cnt;
+}
+
+static int count_substr_ci(const char *s, const char *sub) {
+    size_t sl = strlen(sub); int cnt = 0;
+    for (const char *p = s; *p; p++) {
+        if (!strncasecmp(p, sub, sl)) { cnt++; p += sl - 1; }
+    }
+    return cnt;
+}
+
+static void add_finding(Finding *fs, int *nf, int cap, const char *sev, const char *cat, const char *msg, const char *fix, int tok, int ms, const char *risk) {
+    if (*nf >= cap) return;
+    Finding *f = &fs[(*nf)++];
+    snprintf(f->sev, sizeof(f->sev), "%s", sev); snprintf(f->cat, sizeof(f->cat), "%s", cat);
+    snprintf(f->risk, sizeof(f->risk), "%s", risk); snprintf(f->msg, sizeof(f->msg), "%s", msg);
+    snprintf(f->fix, sizeof(f->fix), "%s", fix); f->tok = tok; f->ms = ms;
+}
+
+static int sev_rank(const char *s) { return !strcmp(s,"HIGH")?0 : !strcmp(s,"MEDIUM")?1 : 2; }
+static int cmp_finding(const void *a, const void *b) {
+    const Finding *x = a, *y = b;
+    int r = sev_rank(x->sev) - sev_rank(y->sev); if (r) return r;
+    if (x->tok != y->tok) return y->tok - x->tok;
+    return y->ms - x->ms;
+}
+static int cmp_skill_tok(const void *a, const void *b) { return ((const SkillEnt*)b)->tok - ((const SkillEnt*)a)->tok; }
+
+static void scan_skills_rec(const char *root, const char *lbl, int depth,
+                            char seen_dirs[][512], int *nsd,
+                            SkillEnt *items, int *ni, int max_i,
+                            DupSkill *dups, int *nd, int max_d) {
+    char rp[PATH_MAX]; if (!realpath(root, rp)) return;
+    for (int i = 0; i < *nsd; i++) if (!strcmp(seen_dirs[i], rp)) return;
+    if (*nsd < 512) snprintf(seen_dirs[(*nsd)++], 512, "%s", rp);
+    char md[4160]; join_path(md, sizeof(md), root, "SKILL.md");
+    struct stat st;
+    if (stat(md, &st) == 0 && S_ISREG(st.st_mode)) {
+        char *txt = read_file_all(md, 16384, NULL); if (!txt) return;
+        char fm[4096] = "", name[96] = "", desc[1024] = "";
+        if (!strncmp(txt, "---", 3)) {
+            const char *s = strchr(txt + 3, '\n');
+            const char *e = s ? strstr(s, "\n---") : NULL;
+            if (s && e) { size_t l = (size_t)(e - s - 1); if (l >= sizeof(fm)) l = sizeof(fm)-1; memcpy(fm, s+1, l); fm[l] = '\0'; }
+        }
+        if (!fm[0]) snprintf(fm, sizeof(fm), "%.400s", txt);
+        free(txt);
+        /* Extract name: and description: */
+        for (char *ln = fm; ln && *ln; ) {
+            char *nl = strchr(ln, '\n'); size_t ll = nl ? (size_t)(nl - ln) : strlen(ln);
+            if (!strncmp(ln, "name:", 5) && !name[0]) {
+                const char *v = ln + 5; while (v < ln + ll && (*v==' '||*v=='\t'||*v=='"'||*v=='\'')) v++;
+                size_t k = 0; while (v < ln + ll && *v!='"' && *v!='\'' && *v!='\r' && k+1 < sizeof(name)) name[k++] = *v++;
+                while (k > 0 && isspace((unsigned char)name[k-1])) k--; name[k] = '\0';
+            } else if (!strncmp(ln, "description:", 12) && !desc[0]) {
+                const char *v = ln + 12; while (v < ln + ll && (*v==' '||*v=='\t')) v++;
+                size_t dp = 0;
+                if (*v != '>' && *v != '|') { while (v < ln + ll && dp+1 < sizeof(desc)) desc[dp++] = *v++; }
+                char *nx = nl ? nl + 1 : NULL;
+                while (nx && *nx && (*nx == ' ' || *nx == '\t')) {
+                    char *nnl = strchr(nx, '\n'); size_t nll = nnl ? (size_t)(nnl - nx) : strlen(nx);
+                    const char *q = nx; while (q < nx + nll && (*q==' '||*q=='\t')) q++;
+                    if (dp && dp+1 < sizeof(desc)) desc[dp++] = ' ';
+                    while (q < nx + nll && *q!='\r' && dp+1 < sizeof(desc)) desc[dp++] = *q++;
+                    nx = nnl ? nnl + 1 : NULL;
+                }
+                desc[dp] = '\0';
+            }
+            ln = nl ? nl + 1 : NULL;
+        }
+        if (!name[0]) snprintf(name, sizeof(name), "%s", base_name(root));
+        char ent[2048]; snprintf(ent, sizeof(ent), "- %s (%s): %s", name, md, desc);
+        int tok = est_tokens_str(ent);
+        char mdrp[PATH_MAX]; if (!realpath(md, mdrp)) snprintf(mdrp, sizeof(mdrp), "%s", md);
+        int dup_i = -1;
+        for (int i = 0; i < *ni; i++) if (!strcmp(items[i].name, name)) { dup_i = i; break; }
+        if (dup_i >= 0) {
+            if (*nd < max_d) {
+                DupSkill *d = &dups[(*nd)++];
+                snprintf(d->name, sizeof(d->name), "%s", name);
+                snprintf(d->kind, sizeof(d->kind), "%s", !strcmp(items[dup_i].real, mdrp) ? "symlink_same_target" : "name_collision");
+                snprintf(d->kept, sizeof(d->kept), "%s", items[dup_i].src);
+                snprintf(d->dup, sizeof(d->dup), "%s", lbl); d->tok = tok;
+            }
+        } else if (*ni < max_i) {
+            SkillEnt *it = &items[(*ni)++];
+            snprintf(it->name, sizeof(it->name), "%s", name); snprintf(it->src, sizeof(it->src), "%s", lbl);
+            snprintf(it->real, sizeof(it->real), "%s", mdrp); it->tok = tok; it->bytes = (int)strlen(ent);
+        }
+        return;
+    }
+    if (depth >= 2) return;
+    DIR *dp = opendir(root); if (!dp) return;
+    char names[256][128]; int nc = 0; struct dirent *de;
+    while ((de = readdir(dp)) && nc < 256) {
+        if (de->d_name[0] == '.' || !strcmp(de->d_name, "node_modules")) continue;
+        snprintf(names[nc++], 128, "%s", de->d_name);
+    }
+    closedir(dp);
+    for (int i = 0; i < nc - 1; i++) for (int j = i + 1; j < nc; j++) if (strcmp(names[i], names[j]) > 0) { char t[128]; memcpy(t, names[i], 128); memcpy(names[i], names[j], 128); memcpy(names[j], t, 128); }
+    for (int i = 0; i < nc; i++) {
+        char sub[4160]; join_path(sub, sizeof(sub), root, names[i]);
+        if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+            scan_skills_rec(sub, lbl, depth + 1, seen_dirs, nsd, items, ni, max_i, dups, nd, max_d);
+    }
+}
+
+typedef struct { char path[4160]; long long mtime, sz; } LogF;
+static int cmp_logf(const void *a, const void *b) { long long d = ((const LogF*)b)->mtime - ((const LogF*)a)->mtime; return (d>0)-(d<0); }
+
+static int cmd_doctor(int argc, char **argv, const char *argv0) {
+    char ws[4096] = ""; bool clean_safe = false, aj = false, aa = false;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--workspace") && i+1 < argc) snprintf(ws, sizeof(ws), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--clean-safe")) clean_safe = true;
+        else if (!strcmp(argv[i], "--json")) aj = true;
+        else if (!strcmp(argv[i], "--agent")) aa = true;
+    }
+    if (!ws[0]) { if (!getcwd(ws, sizeof(ws))) ws[0] = '\0'; }
+    const char *hm = getenv("HOME"); if (!hm) hm = "";
+    const char *ghe = getenv("AGY_HOME"), *ahe = getenv("AGY_AGENTS_HOME");
+    char gh[4096], ah[4096], proot[4096] = ".";
+    if (ghe && *ghe) snprintf(gh, sizeof(gh), "%s", ghe); else snprintf(gh, sizeof(gh), "%s/.gemini", hm);
+    if (ahe && *ahe) snprintf(ah, sizeof(ah), "%s", ahe); else snprintf(ah, sizeof(ah), "%s/.agents", hm);
+    if (argv0 && realpath(argv0, proot)) {
+        char *s1 = strrchr(proot, '/'); if (s1) { *s1 = '\0'; char *s2 = strrchr(proot, '/'); if (s2) *s2 = '\0'; }
+    }
+
+    if (clean_safe) {
+        int rm_c = 0, rm_l = 0; long long freed = 0;
+        char cdir[4160], ldir[4160];
+        join_path(cdir, sizeof(cdir), gh, "antigravity-cli/crashes");
+        join_path(ldir, sizeof(ldir), gh, "antigravity-cli/log");
+        DIR *dp = opendir(cdir);
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp))) {
+                size_t l = strlen(de->d_name);
+                if (l > 4 && !strcmp(de->d_name + l - 4, ".log")) {
+                    char fp[4224]; join_path(fp, sizeof(fp), cdir, de->d_name); struct stat st;
+                    if (stat(fp, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 && unlink(fp) == 0) rm_c++;
+                }
+            }
+            closedir(dp);
+        }
+        LogF *lfs = NULL; int nl = 0, cap = 0;
+        dp = opendir(ldir);
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp))) {
+                size_t l = strlen(de->d_name);
+                if (!strncmp(de->d_name, "cli-", 4) && l > 4 && !strcmp(de->d_name + l - 4, ".log")) {
+                    char fp[4224]; join_path(fp, sizeof(fp), ldir, de->d_name); struct stat st;
+                    if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)) {
+                        if (nl >= cap) { cap = cap ? cap * 2 : 64; lfs = realloc(lfs, (size_t)cap * sizeof(LogF)); }
+                        snprintf(lfs[nl].path, sizeof(lfs[nl].path), "%s", fp);
+                        lfs[nl].mtime = (long long)st.st_mtime; lfs[nl].sz = (long long)st.st_size; nl++;
+                    }
+                }
+            }
+            closedir(dp);
+        }
+        if (nl > 30) {
+            qsort(lfs, (size_t)nl, sizeof(LogF), cmp_logf);
+            for (int i = 30; i < nl; i++) if (unlink(lfs[i].path) == 0) { rm_l++; freed += lfs[i].sz; }
+        }
+        free(lfs);
+        if (aj || aa) printf("{\"removed_empty_crashes\":%d,\"removed_old_logs\":%d,\"freed_bytes\":%lld}\n", rm_c, rm_l, freed);
+        else printf("AGY Tune Safe Clean: removed %d empty crash logs, %d old CLI logs (freed %.2f MB).\n", rm_c, rm_l, (double)freed / (1024.0 * 1024.0));
+        return 0;
+    }
+
+    Finding findings[128]; int nf = 0;
+    /* 1. Load disabled plugins, orphaned sidecars & ghost plugins from config/config.json */
+    char dis_plugs[64][64], orphans[32][96], ghosts[32][64]; int ndis = 0, norph = 0, nghost = 0;
+    char cfgp[4160]; join_path(cfgp, sizeof(cfgp), gh, "config/config.json");
+    char *cfgtxt = read_file_all(cfgp, 131072, NULL);
+    if (cfgtxt) {
+        const char *pl = jobj_get(cfgtxt, "plugins");
+        if (pl && *pl == '{') {
+            const char *p = skip_ws(pl + 1);
+            while (*p && *p != '}') {
+                char k[64]; p = parse_jstr(p, k, sizeof(k)); if (!p) break;
+                p = skip_ws(p); if (*p != ':') break;
+                const char *v = skip_ws(p + 1);
+                bool en = true;
+                if (*v == '{' && jval_bool(jobj_get(v, "enabled"), &en) && !en && ndis < 64)
+                    snprintf(dis_plugs[ndis++], 64, "%s", k);
+                char pdir[4224]; snprintf(pdir, sizeof(pdir), "%s/config/plugins/%s", gh, k);
+                struct stat pst; if (stat(pdir, &pst) != 0 && nghost < 32) snprintf(ghosts[nghost++], 64, "%s", k);
+                p = skip_jval(v); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+            }
+        }
+        const char *sc = jobj_get(cfgtxt, "sidecars");
+        if (sc && *sc == '{') {
+            const char *p = skip_ws(sc + 1);
+            while (*p && *p != '}') {
+                char k[96]; p = parse_jstr(p, k, sizeof(k)); if (!p) break;
+                p = skip_ws(p); if (*p != ':') break;
+                const char *v = skip_ws(p + 1);
+                char pref[64]; snprintf(pref, sizeof(pref), "%s", k);
+                char *sl = strchr(pref, '/'); if (sl) *sl = '\0';
+                for (int i = 0; i < ndis; i++) if (!strcmp(dis_plugs[i], pref) && norph < 32) { snprintf(orphans[norph++], 96, "%s", k); break; }
+                p = skip_jval(v); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+            }
+        }
+        free(cfgtxt);
+    }
+
+    /* 2. Check MCP fake-disabled servers */
+    int mcp_zombies = 0;
+    const char *mcp_rels[] = {"config/mcp_config.json", "antigravity/mcp_config.json", NULL};
+    for (int i = 0; mcp_rels[i]; i++) {
+        char mp[4160]; join_path(mp, sizeof(mp), gh, mcp_rels[i]);
+        char *mt = read_file_all(mp, 131072, NULL); if (!mt) continue;
+        const char *ms = jobj_get(mt, "mcpServers");
+        if (ms && *ms == '{') {
+            const char *p = skip_ws(ms + 1);
+            while (*p && *p != '}') {
+                char nm[96]; p = parse_jstr(p, nm, sizeof(nm)); if (!p) break;
+                p = skip_ws(p); if (*p != ':') break;
+                const char *v = skip_ws(p + 1);
+                bool dval = false;
+                if (*v == '{' && jval_bool(jobj_get(v, "disabled"), &dval) && dval) {
+                    mcp_zombies++;
+                    char msg[256], fix[256];
+                    snprintf(msg, sizeof(msg), "Fake-disabled MCP '%s' in %s (agy still spawns disabled stdio servers).", nm, mcp_rels[i]);
+                    snprintf(fix, sizeof(fix), "Move '%s' to mcp_config.disabled.json and remove from %s.", nm, mcp_rels[i]);
+                    add_finding(findings, &nf, 128, "HIGH", "mcp", msg, fix, 0, 300, "SAFE_REVERSIBLE");
+                }
+                p = skip_jval(v); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+            }
+        }
+        free(mt);
+    }
+
+    /* 3. Check rules prefix & unhobble prompt anti-patterns */
+    char rpaths[64][4160]; int nrp = 0;
+    if (hm[0]) snprintf(rpaths[nrp++], 4160, "%s/AGENTS.md", hm);
+    snprintf(rpaths[nrp++], 4160, "%s/GEMINI.md", gh);
+    if (ws[0]) { snprintf(rpaths[nrp++], 4160, "%s/AGENTS.md", ws); snprintf(rpaths[nrp++], 4160, "%s/GEMINI.md", ws); }
+    char pdir_root[4160]; join_path(pdir_root, sizeof(pdir_root), gh, "config/plugins");
+    DIR *pdp = opendir(pdir_root);
+    if (pdp) {
+        struct dirent *de;
+        while ((de = readdir(pdp))) {
+            if (de->d_name[0] == '.') continue;
+            bool is_dis = false; for (int i = 0; i < ndis; i++) if (!strcmp(dis_plugs[i], de->d_name)) is_dis = true;
+            if (is_dis) continue;
+            char rd[4224]; snprintf(rd, sizeof(rd), "%s/%s/rules", pdir_root, de->d_name);
+            DIR *rdp = opendir(rd); if (!rdp) continue;
+            struct dirent *rde;
+            while ((rde = readdir(rdp)) && nrp < 64) {
+                size_t l = strlen(rde->d_name);
+                if (l > 3 && !strcmp(rde->d_name + l - 3, ".md")) snprintf(rpaths[nrp++], 4160, "%s/%s", rd, rde->d_name);
+            }
+            closedir(rdp);
+        }
+        closedir(pdp);
+    }
+    char seen_r[64][512]; int nsr = 0, rbytes = 0, rtok = 0, rscanned = 0;
+    int t_boost = 0, t_rit = 0, t_scaf = 0, t_sub = 0, t_bloat = 0;
+    FlagRule flagged[32]; int nflag = 0;
+    for (int i = 0; i < nrp; i++) {
+        struct stat st; if (stat(rpaths[i], &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char rp[PATH_MAX]; if (!realpath(rpaths[i], rp)) snprintf(rp, sizeof(rp), "%s", rpaths[i]);
+        bool dup = false; for (int j = 0; j < nsr; j++) if (!strcmp(seen_r[j], rp)) dup = true;
+        if (dup) continue;
+        if (nsr < 64) snprintf(seen_r[nsr++], 512, "%s", rp);
+        size_t flen = 0; char *raw = read_file_all(rpaths[i], 262144, &flen); if (!raw) continue;
+        rscanned++; rbytes += (int)flen; int tok = est_tokens_str(raw); rtok += tok;
+        /* Strip fenced ```...``` blocks */
+        char *stripped = malloc(flen + 1); size_t sp = 0; bool in_f = false;
+        for (size_t k = 0; k < flen; ) {
+            if (!strncmp(raw + k, "```", 3)) { in_f = !in_f; k += 3; continue; }
+            if (!in_f) stripped[sp++] = raw[k];
+            k++;
+        }
+        stripped[sp] = '\0'; free(raw);
+        int bh = count_word_ci(stripped, "IMPORTANT", true) + count_word_ci(stripped, "MUST", true) +
+                 count_word_ci(stripped, "CRITICAL", true) + count_word_ci(stripped, "MANDATORY", true) +
+                 count_word_ci(stripped, "ALWAYS", true) + count_word_ci(stripped, "NEVER", true) +
+                 count_substr_ci(stripped, "绝对禁止") + count_substr_ci(stripped, "必须严格") +
+                 count_substr_ci(stripped, "务必") + count_substr_ci(stripped, "切记");
+        int rh = count_substr_ci(stripped, "double-check your work") + count_substr_ci(stripped, "double check your work") +
+                 count_substr_ci(stripped, "always verify twice") + count_substr_ci(stripped, "re-read after every edit") +
+                 count_substr_ci(stripped, "reread after every edit") + count_substr_ci(stripped, "check every tool call") +
+                 count_substr_ci(stripped, "每次改完必须重新检查") + count_substr_ci(stripped, "务必再次核对") + count_substr_ci(stripped, "每步都必须复查");
+        int sh = count_substr_ci(stripped, "<brainstorm>") + count_substr_ci(stripped, "<thinking>") + count_substr_ci(stripped, "<scratchpad>") +
+                 count_substr_ci(stripped, "think step-by-step") + count_substr_ci(stripped, "think step by step") +
+                 count_substr_ci(stripped, "write out your reasoning") + count_substr_ci(stripped, "先在标签里思考") + count_substr_ci(stripped, "输出你的思考过程");
+        int dh = count_substr_ci(stripped, "must use a sub-agent") + count_substr_ci(stripped, "must use a subagent") +
+                 count_substr_ci(stripped, "always delegate") + count_substr_ci(stripped, "必须派子代理") + count_substr_ci(stripped, "强制委派给子代理");
+        free(stripped);
+        t_boost += bh; t_rit += rh; t_scaf += sh; t_sub += dh;
+        const char *bn = base_name(rpaths[i]); char msg[256], fix[256];
+        bool any_f = false;
+        if (bh >= 6) { any_f = true; snprintf(msg, sizeof(msg), "Rule '%s' has %d effort boosters (MUST/IMPORTANT/务必); uncalibrated signal (~11%% cost tax).", bn, bh); snprintf(fix, sizeof(fix), "Trim shouting in %s; rely on model effort setting.", rpaths[i]); add_finding(findings, &nf, 128, "INFO", "prompt", msg, fix, 0, 0, "REVIEW"); }
+        if (rh > 0) { any_f = true; snprintf(msg, sizeof(msg), "Rule '%s' contains %d verification ritual(s) (~23%% cost tax).", bn, rh); snprintf(fix, sizeof(fix), "Remove ritual in %s; rely on explicit completion criteria.", rpaths[i]); add_finding(findings, &nf, 128, "MEDIUM", "prompt", msg, fix, 0, 0, "REVIEW"); }
+        if (sh > 0) { any_f = true; snprintf(msg, sizeof(msg), "Rule '%s' contains %d reasoning scaffold(s) (<brainstorm>/step-by-step).", bn, sh); snprintf(fix, sizeof(fix), "Remove scripted reasoning in %s; frontier models use native thinking.", rpaths[i]); add_finding(findings, &nf, 128, "MEDIUM", "prompt", msg, fix, 0, 0, "REVIEW"); }
+        if (dh > 0) { any_f = true; snprintf(msg, sizeof(msg), "Rule '%s' mandates sub-agent delegation (%d hit(s); ~55%% cost tax).", bn, dh); snprintf(fix, sizeof(fix), "In %s, offer sub-agents as optional rather than mandatory.", rpaths[i]); add_finding(findings, &nf, 128, "MEDIUM", "prompt", msg, fix, 0, 0, "REVIEW"); }
+        if (tok > 1500) { any_f = true; t_bloat++; snprintf(msg, sizeof(msg), "Rule '%s' is ~%d tok (>1500 tok); dense fixed rules hobble frontier models.", bn, tok); snprintf(fix, sizeof(fix), "Trim outdated process rules in %s.", rpaths[i]); add_finding(findings, &nf, 128, "MEDIUM", "prompt", msg, fix, tok - 1500, 0, "REVIEW"); }
+        if (any_f && nflag < 32) {
+            FlagRule *fr = &flagged[nflag++]; snprintf(fr->path, sizeof(fr->path), "%s", rpaths[i]);
+            fr->boost = bh >= 6 ? bh : 0; fr->rit = rh; fr->scaf = sh; fr->sub = dh; fr->tok = tok > 1500 ? tok : 0;
+        }
+    }
+
+    /* 4. Check skills prefix & duplicates */
+    char (*seen_dirs)[512] = calloc(512, 512); int nsd = 0;
+    SkillEnt *skills = calloc(512, sizeof(SkillEnt)); int nsk = 0;
+    DupSkill *dups = calloc(128, sizeof(DupSkill)); int ndup = 0;
+    if (ws[0]) { char wr[4160]; join_path(wr, sizeof(wr), ws, ".agents/skills"); scan_skills_rec(wr, "workspace:.agents/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128); }
+    char sr1[4160], sr2[4160], sr3[4160], sr4[4160];
+    join_path(sr1, sizeof(sr1), ah, "skills"); join_path(sr2, sizeof(sr2), gh, "skills");
+    join_path(sr3, sizeof(sr3), gh, "config/skills"); join_path(sr4, sizeof(sr4), gh, "antigravity-cli/skills");
+    scan_skills_rec(sr1, "global:~/.agents/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+    scan_skills_rec(sr2, "global:~/.gemini/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+    scan_skills_rec(sr3, "global:~/.gemini/config/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+    scan_skills_rec(sr4, "cli:~/.gemini/antigravity-cli/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+    pdp = opendir(pdir_root);
+    if (pdp) {
+        struct dirent *de;
+        while ((de = readdir(pdp))) {
+            if (de->d_name[0] == '.') continue;
+            bool is_dis = false; for (int i = 0; i < ndis; i++) if (!strcmp(dis_plugs[i], de->d_name)) is_dis = true;
+            if (is_dis) continue;
+            char psr[4224], plbl[96]; snprintf(psr, sizeof(psr), "%s/%s/skills", pdir_root, de->d_name);
+            snprintf(plbl, sizeof(plbl), "plugin:%s", de->d_name);
+            scan_skills_rec(psr, plbl, 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+        }
+        closedir(pdp);
+    }
+    int stok = 0, heavy_cnt = 0, heavy_sav = 0, sdup_cnt = 0, sdup_tok = 0, cdup_cnt = 0, cdup_tok = 0;
+    for (int i = 0; i < nsk; i++) { stok += skills[i].tok; if (skills[i].tok > 120) { heavy_cnt++; heavy_sav += skills[i].tok - 80; } }
+    for (int i = 0; i < ndup; i++) { if (!strcmp(dups[i].kind, "symlink_same_target")) { sdup_cnt++; sdup_tok += dups[i].tok; } else { cdup_cnt++; cdup_tok += dups[i].tok; } }
+    if (sdup_cnt) { char m[256]; snprintf(m, sizeof(m), "Found %d redundant symlink duplicate(s).", sdup_cnt); add_finding(findings, &nf, 128, "MEDIUM", "skills", m, "Move redundant symlinks to .trash/.", sdup_tok, 0, "SAFE_REVERSIBLE"); }
+    if (cdup_cnt) { char m[256]; snprintf(m, sizeof(m), "Found %d skill name collision(s).", cdup_cnt); add_finding(findings, &nf, 128, "MEDIUM", "skills", m, "Inspect colliding paths and archive unused copies.", cdup_tok, 0, "REVIEW"); }
+    if (stok > 15000 || nsk > 80) { char m[256]; snprintf(m, sizeof(m), "Skill frontmatter totals ~%d tok/turn across %d skills.", stok, nsk); add_finding(findings, &nf, 128, "HIGH", "skills", m, "Archive low-frequency skills or shorten descriptions.", stok > 5000 ? stok - 5000 : 0, 0, "REVIEW"); }
+    else if (stok > 5000) { char m[256]; snprintf(m, sizeof(m), "Skill frontmatter consumes ~%d tok/turn across %d skills.", stok, nsk); add_finding(findings, &nf, 128, "MEDIUM", "skills", m, "Disable unused plugins or archive low-frequency skills.", stok - 3000, 0, "REVIEW"); }
+    if (heavy_cnt) { char m[256]; snprintf(m, sizeof(m), "%d skill(s) exceed 120 tok in description.", heavy_cnt); add_finding(findings, &nf, 128, "INFO", "skills", m, "Trim verbose SKILL.md descriptions.", heavy_sav, 0, "REVIEW"); }
+    qsort(skills, (size_t)nsk, sizeof(SkillEnt), cmp_skill_tok);
+
+    /* 5. Check hooks (wildcards, ask fallback, overlapping PreToolUse matchers, native freshness) */
+    int hook_ms = 0;
+    char nbin[4160], csrc[4160]; join_path(nbin, sizeof(nbin), proot, "bin/context-guard"); join_path(csrc, sizeof(csrc), proot, "scripts/context_guard.c");
+    struct stat nst, cst;
+    if (stat(nbin, &nst) != 0) { hook_ms += 50; add_finding(findings, &nf, 128, "INFO", "hooks", "agy-tune running in Python fallback mode (~25ms).", "Run scripts/build-native.sh.", 0, 50, "SAFE_REVERSIBLE"); }
+    else if (stat(csrc, &cst) == 0 && nst.st_mtime < cst.st_mtime) add_finding(findings, &nf, 128, "MEDIUM", "hooks", "bin/context-guard is older than scripts/context_guard.c.", "Rebuild via scripts/build-native.sh.", 0, 0, "SAFE_REVERSIBLE");
+    char hfiles[32][4160]; int nhf = 0;
+    join_path(hfiles[nhf++], 4160, gh, "config/hooks.json");
+    pdp = opendir(pdir_root);
+    if (pdp) {
+        struct dirent *de;
+        while ((de = readdir(pdp)) && nhf < 32) {
+            if (de->d_name[0] == '.') continue;
+            bool is_dis = false; for (int i = 0; i < ndis; i++) if (!strcmp(dis_plugs[i], de->d_name)) is_dis = true;
+            if (is_dis) continue;
+            char hf[4224]; snprintf(hf, sizeof(hf), "%s/%s/hooks.json", pdir_root, de->d_name);
+            if (access(hf, R_OK) == 0) snprintf(hfiles[nhf++], 4160, "%s", hf);
+        }
+        closedir(pdp);
+    }
+    bool ask_fb = false; char wilds[256] = ""; int nwild = 0, run_cmd_hooks = 0;
+    for (int i = 0; i < nhf; i++) {
+        char *ht = read_file_all(hfiles[i], 131072, NULL); if (!ht) continue;
+        if (strstr(ht, "\"decision\":\"ask\"") && strstr(ht, "else")) ask_fb = true;
+        const char *p = skip_ws(ht);
+        if (*p == '{') {
+            p = skip_ws(p + 1);
+            while (*p && *p != '}') {
+                char gn[64]; p = parse_jstr(p, gn, sizeof(gn)); if (!p) break;
+                p = skip_ws(p); if (*p != ':') break;
+                const char *grp = skip_ws(p + 1);
+                bool en = true; jval_bool(jobj_get(grp, "enabled"), &en);
+                if (en && *grp == '{') {
+                    const char *evs[] = {"PreToolUse", "PostToolUse", NULL};
+                    for (int e = 0; evs[e]; e++) {
+                        const char *arr = jobj_get(grp, evs[e]);
+                        if (arr && *arr == '[') {
+                            const char *q = skip_ws(arr + 1);
+                            while (*q && *q != ']') {
+                                if (*q == '{') {
+                                    char mt[64] = ""; jval_str(jobj_get(q, "matcher"), mt, sizeof(mt));
+                                    if (!mt[0] || !strcmp(mt, "*") || !strcmp(mt, ".*")) {
+                                        nwild++;
+                                        if (strlen(wilds) < 200) { if (wilds[0]) strcat(wilds, ", "); strncat(wilds, gn, 40); strcat(wilds, ":"); strncat(wilds, evs[e], 16); }
+                                    }
+                                    if (e == 0 && !strcmp(mt, "run_command")) run_cmd_hooks++;
+                                }
+                                q = skip_jval(q); if (!q) break; q = skip_ws(q); if (*q == ',') q = skip_ws(q + 1);
+                            }
+                        }
+                    }
+                }
+                p = skip_jval(grp); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
+            }
+        }
+        free(ht);
+    }
+    if (ask_fb) add_finding(findings, &nf, 128, "MEDIUM", "hooks", "Global hooks.json falls back to {\"decision\":\"ask\"}.", "Change fallback branch to '{}'.", 0, 0, "SAFE_REVERSIBLE");
+    if (nwild) { char m[256]; snprintf(m, sizeof(m), "Wildcard tool matcher in %s.", wilds); hook_ms += 10 * nwild; add_finding(findings, &nf, 128, "INFO", "hooks", m, "Narrow matcher to specific tool names.", 0, 10 * nwild, "REVIEW"); }
+    if (run_cmd_hooks > 1) { char m[256]; snprintf(m, sizeof(m), "%d PreToolUse hooks stack synchronously on run_command.", run_cmd_hooks); add_finding(findings, &nf, 128, "INFO", "hooks", m, "Review overlapping run_command hooks (e.g. agy-tune + rtk).", 0, 4 * (run_cmd_hooks - 1), "REVIEW"); }
+
+    /* 6. Check state hygiene */
+    int zc = 0, lc = 0; long long lbytes = 0;
+    char cdir[4160], ldir[4160];
+    join_path(cdir, sizeof(cdir), gh, "antigravity-cli/crashes");
+    join_path(ldir, sizeof(ldir), gh, "antigravity-cli/log");
+    DIR *dp = opendir(cdir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            size_t l = strlen(de->d_name);
+            if (l > 4 && !strcmp(de->d_name + l - 4, ".log")) {
+                char fp[4224]; join_path(fp, sizeof(fp), cdir, de->d_name); struct stat st;
+                if (stat(fp, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) zc++;
+            }
+        }
+        closedir(dp);
+    }
+    dp = opendir(ldir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            size_t l = strlen(de->d_name);
+            if (!strncmp(de->d_name, "cli-", 4) && l > 4 && !strcmp(de->d_name + l - 4, ".log")) {
+                char fp[4224]; join_path(fp, sizeof(fp), ldir, de->d_name); struct stat st;
+                if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)) { lc++; lbytes += (long long)st.st_size; }
+            }
+        }
+        closedir(dp);
+    }
+    if (zc >= 5) { char m[256]; snprintf(m, sizeof(m), "%d empty (0-byte) crash logs.", zc); add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --clean-safe'.", 0, 0, "SAFE_REVERSIBLE"); }
+    if (lc >= 100 || lbytes >= 10 * 1024 * 1024) { char m[256]; snprintf(m, sizeof(m), "%d CLI logs (%.1f MB) in antigravity-cli/log.", lc, (double)lbytes/(1024.0*1024.0)); add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --clean-safe' to keep latest 30 logs.", 0, 0, "SAFE_REVERSIBLE"); }
+    if (norph) { char m[256]; snprintf(m, sizeof(m), "%d orphaned sidecar entry(ies) for disabled plugin(s): %s.", norph, orphans[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove disabled plugin entries from config/config.json sidecars.", 0, 0, "SAFE_REVERSIBLE"); }
+    if (nghost) { char m[256]; snprintf(m, sizeof(m), "%d ghost plugin entry(ies) in config/config.json not found on disk: %s.", nghost, ghosts[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove stale plugin entries from config/config.json.", 0, 0, "SAFE_REVERSIBLE"); }
+
+    qsort(findings, (size_t)nf, sizeof(Finding), cmp_finding);
+    int r_rec = rtok > 400 ? rtok - 400 : 0, s_rec = stok > 1500 ? stok - 1500 : 0;
+    int t_cur = rtok + stok, t_rec = t_cur > 1900 ? t_cur - 1900 : 0;
+    double t_pct = t_cur ? (double)t_rec * 100.0 / (double)t_cur : 0.0;
+    bool at_floor = (r_rec == 0 && s_rec == 0 && hook_ms == 0 && mcp_zombies == 0);
+
+    if (aa) {
+        printf("{\"metrics\":{\"rules_tokens_est\":%d,\"skills_tokens_est\":%d,\"unique_skills\":%d,\"duplicate_skills\":%d,\"heavy_desc_count\":%d,\"zero_byte_crashes\":%d,\"prompt_anti_patterns\":%d},"
+               "\"floors\":{\"total_prefix_reclaimable_tok\":%d,\"total_prefix_headroom_pct\":%.1f,\"hook_reclaimable_ms\":%d,\"mcp_zombies\":%d,\"at_practical_floor\":%s},"
+               "\"unhobble\":{\"files_scanned\":%d,\"totals\":{\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"bloated_rules\":%d}},"
+               "\"top_proposals\":[",
+               rtok, stok, nsk, ndup, heavy_cnt, zc, t_boost + t_rit + t_scaf + t_sub + t_bloat,
+               t_rec, t_pct, hook_ms, mcp_zombies, at_floor?"true":"false",
+               rscanned, t_boost, t_rit, t_scaf, t_sub, t_bloat);
+        int lim = nf < 6 ? nf : 6;
+        for (int i = 0; i < lim; i++) {
+            printf("%s{\"severity\":\"%s\",\"category\":\"%s\",\"risk\":\"%s\",\"message\":\"", i?",":"", findings[i].sev, findings[i].cat, findings[i].risk);
+            fprint_jstr(stdout, findings[i].msg, 256); fputs("\",\"fix\":\"", stdout); fprint_jstr(stdout, findings[i].fix, 256);
+            printf("\",\"impact_tokens_est\":%d,\"impact_ms_est\":%d}", findings[i].tok, findings[i].ms);
+        }
+        puts("]}");
+    } else if (aj) {
+        fputs("{\"gemini_home\":\"", stdout); fprint_jstr(stdout, gh, 4096);
+        fputs("\",\"workspace\":\"", stdout); fprint_jstr(stdout, ws, 4096);
+        printf("\",\"prefix\":{\"rules_bytes\":%d,\"rules_tokens_est\":%d,\"unique_skills\":%d,\"skills_tokens_est\":%d,\"heavy_desc_count\":%d,\"duplicate_skills\":[",
+               rbytes, rtok, nsk, stok, heavy_cnt);
+        for (int i = 0; i < ndup; i++) {
+            printf("%s{\"name\":\"", i?",":""); fprint_jstr(stdout, dups[i].name, 96);
+            printf("\",\"kind\":\"%s\",\"kept\":\"%s\",\"duplicate\":\"%s\",\"tokens\":%d}", dups[i].kind, dups[i].kept, dups[i].dup, dups[i].tok);
+        }
+        fputs("],\"top_heavy_skills\":[", stdout);
+        for (int i = 0; i < nsk && i < 5; i++) {
+            printf("%s{\"name\":\"", i?",":""); fprint_jstr(stdout, skills[i].name, 96);
+            printf("\",\"source\":\"%s\",\"tokens\":%d,\"bytes\":%d}", skills[i].src, skills[i].tok, skills[i].bytes);
+        }
+        printf("]},\"unhobble\":{\"files_scanned\":%d,\"totals\":{\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"bloated_rules\":%d},\"flagged_files\":[",
+               rscanned, t_boost, t_rit, t_scaf, t_sub, t_bloat);
+        for (int i = 0; i < nflag; i++) {
+            printf("%s{\"path\":\"", i?",":""); fprint_jstr(stdout, flagged[i].path, 512);
+            printf("\",\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"tokens_est\":%d}",
+                   flagged[i].boost, flagged[i].rit, flagged[i].scaf, flagged[i].sub, flagged[i].tok);
+        }
+        printf("]},\"floors\":{\"total_prefix_tokens\":{\"current\":%d,\"floor\":1900,\"reclaimable\":%d,\"headroom_pct\":%.1f},\"hook_latency_ms\":{\"current\":%d,\"floor\":5,\"reclaimable\":%d},\"mcp_zombies\":{\"current\":%d,\"floor\":0,\"reclaimable\":%d},\"at_practical_floor\":%s},"
+               "\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"orphaned_sidecars\":[",
+               t_cur, t_rec, t_pct, 5 + hook_ms, hook_ms, mcp_zombies, mcp_zombies, at_floor?"true":"false", zc, lc, lbytes);
+        for (int i = 0; i < norph; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, orphans[i], 96); putchar('"'); }
+        fputs("],\"ghost_plugins\":[", stdout);
+        for (int i = 0; i < nghost; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, ghosts[i], 64); putchar('"'); }
+        fputs("]},\"findings\":[", stdout);
+        for (int i = 0; i < nf; i++) {
+            printf("%s{\"severity\":\"%s\",\"category\":\"%s\",\"risk\":\"%s\",\"message\":\"", i?",":"", findings[i].sev, findings[i].cat, findings[i].risk);
+            fprint_jstr(stdout, findings[i].msg, 256); fputs("\",\"fix\":\"", stdout); fprint_jstr(stdout, findings[i].fix, 256);
+            printf("\",\"impact_tokens_est\":%d,\"impact_ms_est\":%d}", findings[i].tok, findings[i].ms);
+        }
+        puts("]}");
+    } else {
+        printf("AGY Tune Doctor Report\n============================================================\n"
+               "Rules prefix   : ~%d tok (%d B)\n"
+               "Skills prefix  : ~%d tok (%d unique, %d dup, %d heavy >120tok)\n"
+               "Prompt audit   : %d rule(s), %d flagged (boosters=%d, rituals=%d, scaffolds=%d, mandate_sub=%d, bloated=%d)\n"
+               "State hygiene  : %d cli logs, %d empty crash logs\n"
+               "Floors/headroom: prefix ~%d/1900 tok (reclaimable ~%d, %.1f%%), hook ~%d/5 ms, zombie MCP %d/0\n",
+               rtok, rbytes, stok, nsk, ndup, heavy_cnt, rscanned, nflag, t_boost, t_rit, t_scaf, t_sub, t_bloat,
+               lc, zc, t_cur, t_rec, t_pct, 5 + hook_ms, mcp_zombies);
+        if (at_floor && (nf == 0 || sev_rank(findings[0].sev) > 1)) puts("Tuning status  : [AT PRACTICAL FLOOR]");
+        printf("\nProposals (%d):\n", nf);
+        for (int i = 0; i < nf; i++) printf("  [%s] (%s, %s) %s\n         Fix: %s\n", findings[i].sev, findings[i].cat, findings[i].risk, findings[i].msg, findings[i].fix);
+        if (!nf) puts("  [OK] No actionable issues detected.");
+    }
+    free(seen_dirs); free(skills); free(dups);
+    return 0;
+}
+
+/* ==== 10. ONE-SHOT UNIFIED DIAGNOSTIC WORKFLOW (check, ~5ms) ==== */
+static int cmd_check(int argc, char **argv, const char *argv0) {
+    const char *ws = NULL, *since = "7d"; bool aj = false, aa = false;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--workspace") && i+1 < argc) ws = argv[++i];
+        else if (!strcmp(argv[i], "--since") && i+1 < argc) since = argv[++i];
+        else if (!strcmp(argv[i], "--json")) aj = true;
+        else if (!strcmp(argv[i], "--agent")) aa = true;
+    }
+    char *doc_av[6]; int doc_ac = 0;
+    if (ws) { doc_av[doc_ac++] = "--workspace"; doc_av[doc_ac++] = (char *)ws; }
+    if (aa) doc_av[doc_ac++] = "--agent"; else if (aj) doc_av[doc_ac++] = "--json";
+    char *aud_av[6]; int aud_ac = 0;
+    aud_av[aud_ac++] = "--since"; aud_av[aud_ac++] = (char *)since;
+    if (aa) aud_av[aud_ac++] = "--agent"; else if (aj) aud_av[aud_ac++] = "--json";
+    char *led_av[3]; int led_ac = 0;
+    led_av[led_ac++] = "show";
+    if (aa) led_av[led_ac++] = "--agent"; else if (aj) led_av[led_ac++] = "--json";
+    if (aa || aj) {
+        fputs("{\"doctor\":", stdout); cmd_doctor(doc_ac, doc_av, argv0);
+        fputs(",\"audit\":", stdout); cmd_audit(aud_ac, aud_av);
+        fputs(",\"status\":", stdout); cmd_status(5, aj, aa);
+        fputs(",\"ledger\":", stdout); cmd_ledger(led_ac, led_av);
+        puts("}");
+    } else {
+        cmd_doctor(doc_ac, doc_av, argv0); puts("");
+        cmd_audit(aud_ac, aud_av); puts("");
+        cmd_status(5, false, false); puts("");
+        cmd_ledger(led_ac, led_av);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !strcmp(argv[1],"guard")) return cmd_guard();
     if (!strcmp(argv[1],"cmd-guard")) return cmd_shell_guard();
@@ -1395,6 +2093,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"post-compact")) return cmd_post_compact();
     if (!strcmp(argv[1],"session-start")) return cmd_session_start();
     if (!strcmp(argv[1],"audit")) return cmd_audit(argc-2, argv+2);
+    if (!strcmp(argv[1],"doctor")) return cmd_doctor(argc-2, argv+2, argv[0]);
+    if (!strcmp(argv[1],"ledger")) return cmd_ledger(argc-2, argv+2);
+    if (!strcmp(argv[1],"check")) return cmd_check(argc-2, argv+2, argv[0]);
     if (!strcmp(argv[1],"pause") || !strcmp(argv[1],"resume")) return cmd_pause_resume(!strcmp(argv[1],"pause"), argc>=3 && !strcmp(argv[2],"--json"));
     if (!strcmp(argv[1],"status")) {
         int tail = 10; bool aj = false, aa = false;
