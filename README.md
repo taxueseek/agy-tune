@@ -56,13 +56,17 @@ flowchart LR
 
 ## Quick Install
 
+> **Supported Platforms**: **macOS, Linux, and WSL**. Native Windows (cmd / PowerShell) is not currently supported.
+>
+> **Install Speed-Up**: Compiling the bundled zero-dependency C99 engine (`scripts/build-native.sh`, run automatically by `npx -y agy-tune install`) drops per-hook latency from `~26 ms` (Python fallback) to **`~2.2 ms`** (**10x+ faster**). If no C compiler is available, hooks fail-open to `scripts/fallback.py` automatically.
+
 ```bash
-# Recommended: install plugin, compile native C99 engine, and enable
+# Recommended: install plugin, compile native C99 engine (~2.2 ms), and enable
 npx -y agy-tune install
 
-# Or via Antigravity CLI
+# Or via Antigravity CLI (run build-native.sh once to unlock ~2.2 ms native speed)
 agy plugin install https://github.com/taxueseek/agy-tune
-~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
+sh ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 ```
 
 ---

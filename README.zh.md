@@ -34,13 +34,17 @@
 
 ## 快速安装
 
+> **支持平台**：**macOS、Linux 与 WSL**，目前暂不支持原生 Windows（cmd / PowerShell）。
+>
+> **安装提速说明**：安装后编译内置的零依赖 C99 引擎（`scripts/build-native.sh`，执行 `npx -y agy-tune install` 时会自动完成），可将单次 Hook 延迟从 Python 兜底的 `~26 ms` 降至 **`~2.2 ms`（提速 10 倍以上）**；若本机暂无 C 编译器，Hook 会自动无感回退至 `scripts/fallback.py`。
+
 ```bash
-# 推荐：一键安装插件、编译原生 C99 引擎并启用
+# 推荐：一键安装插件、编译原生 C99 引擎（~2.2 ms）并启用
 npx -y agy-tune install
 
-# 或通过 Antigravity CLI 安装
+# 或通过 Antigravity CLI 安装（执行一次 build-native.sh 即可解锁 ~2.2 ms 原生速度）
 agy plugin install https://github.com/taxueseek/agy-tune
-~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
+sh ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 ```
 
 ---

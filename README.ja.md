@@ -34,6 +34,10 @@
 
 ## クイックインストール
 
+> **対応プラットフォーム**: **macOS / Linux / WSL**（ネイティブ Windows には現在未対応です）。
+>
+> **インストール後の高速化**: 内蔵のゼロ依存 C99 エンジン（`scripts/build-native.sh`、`npx -y agy-tune install` で自動ビルド）をコンパイルすることで、Hook レイテンシが Python フォールバックの `~26 ms` から **`~2.2 ms`（10 倍以上高速）** に短縮されます。
+
 ```bash
 npx -y agy-tune install
 ```

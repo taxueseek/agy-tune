@@ -57,15 +57,36 @@ static void join_path(char *o, size_t c, const char *a, const char *b) {
     size_t l = strlen(a); snprintf(o, c, "%s%s%s", a, (l && a[l-1]=='/')?"":"/", b);
 }
 
+static void get_gemini_home(char *out, size_t cap) {
+    const char *gh = getenv("AGY_HOME");
+    if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
+    if (gh && *gh) { snprintf(out, cap, "%s", gh); return; }
+    const char *hm = getenv("HOME");
+    snprintf(out, cap, "%s/.gemini", hm ? hm : "");
+}
+
+static const char *get_app_data_dir(const char *gh) {
+    const char *app = getenv("AGY_APP_DATA_DIR");
+    if (app && *app) return app;
+    if (gh && *gh) {
+        char p1[4200], p2[4200]; struct stat st;
+        join_path(p1, sizeof(p1), gh, "antigravity-cli");
+        if (stat(p1, &st) == 0 && S_ISDIR(st.st_mode)) return "antigravity-cli";
+        join_path(p2, sizeof(p2), gh, "antigravity");
+        if (stat(p2, &st) == 0 && S_ISDIR(st.st_mode)) return "antigravity";
+    }
+    return "antigravity-cli";
+}
+
 static void get_state_dir(char *out, size_t cap, bool create) {
     const char *v = getenv("AGY_CONTEXT_GUARD_DATA_DIR");
     if (v && *v) snprintf(out, cap, "%s", v);
     else if ((v = getenv("PLUGIN_DATA")) && *v) snprintf(out, cap, "%s", v);
     else {
-        const char *gh = getenv("AGY_HOME"), *hm = getenv("HOME");
-        char pd[4096] = "", par[4096]; struct stat st;
-        if (gh && *gh) snprintf(pd, sizeof(pd), "%s/antigravity-cli/plugin_data/agy-tune", gh);
-        else if (hm && *hm) snprintf(pd, sizeof(pd), "%s/.gemini/antigravity-cli/plugin_data/agy-tune", hm);
+        char gh[4096], pd[4200] = "", par[4200]; struct stat st;
+        get_gemini_home(gh, sizeof(gh));
+        const char *app = get_app_data_dir(gh);
+        if (gh[0]) snprintf(pd, sizeof(pd), "%s/%s/plugin_data/agy-tune", gh, app);
         snprintf(par, sizeof(par), "%s", pd);
         char *sl = strrchr(par, '/'); if (sl) *sl = '\0';
         if (pd[0] && (stat(pd, &st) == 0 || stat(par, &st) == 0)) snprintf(out, cap, "%s", pd);
@@ -420,11 +441,9 @@ static int cmd_guard(void) {
 
     if (has_ext(path, IMG_EXTS) && !env_truthy("AGY_CONTEXT_GUARD_ALLOW_LONG_IMG")) {
         if (!tp[0] && strcmp(sess, "default")) {
-            const char *gh = getenv("AGY_HOME"); if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
-            const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
-            if (!app || !*app) app = "antigravity-cli";
-            if (gh && *gh) snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gh, app, sess);
-            else if (hm && *hm) snprintf(tp, sizeof(tp), "%s/.gemini/%s/brain/%s/.system_generated/logs/transcript.jsonl", hm, app, sess);
+            char gdir[4096]; get_gemini_home(gdir, sizeof(gdir));
+            const char *app = get_app_data_dir(gdir);
+            snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, sess);
         }
         long cur_ctx = latest_transcript_ctx_tokens(tp);
         if (cur_ctx >= img_ctx) {
@@ -896,9 +915,9 @@ static int cmd_audit(int argc, char **argv) {
     }
     char since[32];
     resolve_since_date(since_raw, since, sizeof(since));
-    const char *gh = getenv("AGY_HOME"), *hm = getenv("HOME"); char bdir[4096], cfile[4160];
-    if (gh && *gh) snprintf(bdir, sizeof(bdir), "%s/antigravity-cli/brain", gh);
-    else snprintf(bdir, sizeof(bdir), "%s/.gemini/antigravity-cli/brain", hm ? hm : "");
+    char gdir[4096], bdir[4200], cfile[4160];
+    get_gemini_home(gdir, sizeof(gdir));
+    snprintf(bdir, sizeof(bdir), "%s/%s/brain", gdir, get_app_data_dir(gdir));
     snprintf(cfile, sizeof(cfile), "%s/.agy-tune-audit-cache.bin", bdir);
 
     /* Load binary incremental cache (validated by conv_id + mtime + fsize) */
@@ -1159,31 +1178,49 @@ static bool safe_var_has(const SafeVarSet *sv, const char *name) {
     return false;
 }
 static bool is_agy_scratch_path(const char *p, const char *hm) {
+    (void)hm;
     if (!p || !*p || has_parent_trav(p)) return false;
-    const char *gh = getenv("AGY_HOME");
-    char pref[4160];
-    if (gh && *gh) snprintf(pref, sizeof(pref), "%s/antigravity-cli/brain/", gh);
-    else if (hm && *hm) snprintf(pref, sizeof(pref), "%s/.gemini/antigravity-cli/brain/", hm);
-    else return false;
+    char gdir[4096], pref[4224];
+    get_gemini_home(gdir, sizeof(gdir));
+    if (!gdir[0]) return false;
+    snprintf(pref, sizeof(pref), "%s/%s/brain/", gdir, get_app_data_dir(gdir));
     size_t pl = strlen(pref);
     if (strncmp(p, pref, pl) != 0) return false;
     const char *sc = strstr(p + pl, "/scratch");
     return sc && (sc[8] == '\0' || sc[8] == '/');
 }
-static int build_safe_rm_roots(const char *cwd, char roots[10][4096]) {
+static int build_safe_rm_roots(const char *cwd, char roots[16][4096]) {
     const char *hm = getenv("HOME"), *td = getenv("TMPDIR");
     int nr = 0;
     snprintf(roots[nr++], 4096, "/tmp");
     snprintf(roots[nr++], 4096, "/private/tmp");
-    if (td && *td && nr < 10) { snprintf(roots[nr++], 4096, "%s", td); char rp[4096]; if (realpath(td, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp); }
+    if (td && *td && nr < 16) { snprintf(roots[nr++], 4096, "%s", td); char rp[4096]; if (realpath(td, rp) && nr < 16) snprintf(roots[nr++], 4096, "%s", rp); }
     if (hm && *hm) {
-        if (nr < 10) snprintf(roots[nr++], 4096, "%s/tmp", hm);
-        if (nr < 10) snprintf(roots[nr++], 4096, "%s/scratch", hm);
-        if (nr < 10) snprintf(roots[nr++], 4096, "%s/.t3/scratch", hm);
+        if (nr < 16) snprintf(roots[nr++], 4096, "%s/tmp", hm);
+        if (nr < 16) snprintf(roots[nr++], 4096, "%s/scratch", hm);
     }
-    if (cwd && *cwd && nr < 10) {
+    if (cwd && *cwd && nr < 16) {
         snprintf(roots[nr++], 4096, "%s", cwd);
-        char rp[4096]; if (realpath(cwd, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp);
+        char rp[4096]; if (realpath(cwd, rp) && nr < 16) snprintf(roots[nr++], 4096, "%s", rp);
+    }
+    const char *extra = getenv("AGY_SAFE_RM_ROOTS");
+    if (extra && *extra) {
+        const char *p = extra;
+        while (*p && nr < 16) {
+            const char *col = strchr(p, ':');
+            size_t len = col ? (size_t)(col - p) : strlen(p);
+            if (len > 0 && len < 4096) {
+                char rawr[4096], ex[4096], rp[4096];
+                memcpy(rawr, p, len); rawr[len] = '\0';
+                expand_target(rawr, ex, sizeof(ex));
+                if (ex[0] == '/' && !has_parent_trav(ex)) {
+                    snprintf(roots[nr++], 4096, "%s", ex);
+                    if (realpath(ex, rp) && strcmp(rp, ex) && nr < 16) snprintf(roots[nr++], 4096, "%s", rp);
+                }
+            }
+            if (!col) break;
+            p = col + 1;
+        }
     }
     return nr;
 }
@@ -1228,7 +1265,7 @@ static void track_safe_assignment(const char *seg, const char *cwd, SafeVarSet *
         is_safe = true;
     } else if (rawv[0] && !has_parent_trav(rawv)) {
         const char *hm = getenv("HOME");
-        char roots[10][4096]; int nr = build_safe_rm_roots(cwd, roots);
+        char roots[16][4096]; int nr = build_safe_rm_roots(cwd, roots);
         char ex[4096], rp[4096]; expand_target(rawv, ex, sizeof(ex));
         const char *chk = realpath(ex, rp) ? rp : ex;
         if (is_agy_scratch_path(chk, hm)) is_safe = true;
@@ -1262,7 +1299,7 @@ static bool check_segment_guard(const char *seg, const char *cwd, const SafeVarS
         }
         if (hr && hf) {
             const char *hm = getenv("HOME");
-            char roots[10][4096]; int nr = build_safe_rm_roots(cwd, roots);
+            char roots[16][4096]; int nr = build_safe_rm_roots(cwd, roots);
             for (int i = 0; i < nta; i++) {
                 const char *rt = targs[i];
                 char norm[512]; snprintf(norm, sizeof(norm), "%s", rt);
@@ -2044,9 +2081,10 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
     }
     if (!ws[0]) { if (!getcwd(ws, sizeof(ws))) ws[0] = '\0'; }
     const char *hm = getenv("HOME"); if (!hm) hm = "";
-    const char *ghe = getenv("AGY_HOME"), *ahe = getenv("AGY_AGENTS_HOME");
+    const char *ahe = getenv("AGY_AGENTS_HOME");
     char gh[4096], ah[4096], proot[4096] = ".";
-    if (ghe && *ghe) snprintf(gh, sizeof(gh), "%s", ghe); else snprintf(gh, sizeof(gh), "%s/.gemini", hm);
+    get_gemini_home(gh, sizeof(gh));
+    const char *appdir = get_app_data_dir(gh);
     if (ahe && *ahe) snprintf(ah, sizeof(ah), "%s", ahe); else snprintf(ah, sizeof(ah), "%s/.agents", hm);
     if (argv0 && realpath(argv0, proot)) {
         char *s1 = strrchr(proot, '/'); if (s1) { *s1 = '\0'; char *s2 = strrchr(proot, '/'); if (s2) *s2 = '\0'; }
@@ -2054,9 +2092,9 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
 
     if (clean_safe) {
         int rm_c = 0, rm_l = 0; long long freed = 0;
-        char cdir[4160], ldir[4160];
-        join_path(cdir, sizeof(cdir), gh, "antigravity-cli/crashes");
-        join_path(ldir, sizeof(ldir), gh, "antigravity-cli/log");
+        char cdir[4224], ldir[4224];
+        snprintf(cdir, sizeof(cdir), "%s/%s/crashes", gh, appdir);
+        snprintf(ldir, sizeof(ldir), "%s/%s/log", gh, appdir);
         DIR *dp = opendir(cdir);
         if (dp) {
             struct dirent *de;
@@ -2255,11 +2293,12 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
     if (ws[0]) { char wr[4160]; join_path(wr, sizeof(wr), ws, ".agents/skills"); scan_skills_rec(wr, "workspace:.agents/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128); }
     char sr1[4160], sr2[4160], sr3[4160], sr4[4160];
     join_path(sr1, sizeof(sr1), ah, "skills"); join_path(sr2, sizeof(sr2), gh, "skills");
-    join_path(sr3, sizeof(sr3), gh, "config/skills"); join_path(sr4, sizeof(sr4), gh, "antigravity-cli/skills");
+    join_path(sr3, sizeof(sr3), gh, "config/skills"); snprintf(sr4, sizeof(sr4), "%s/%s/skills", gh, appdir);
     scan_skills_rec(sr1, "global:~/.agents/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
     scan_skills_rec(sr2, "global:~/.gemini/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
     scan_skills_rec(sr3, "global:~/.gemini/config/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
-    scan_skills_rec(sr4, "cli:~/.gemini/antigravity-cli/skills", 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
+    char sr4_lbl[128]; snprintf(sr4_lbl, sizeof(sr4_lbl), "app:~/.gemini/%s/skills", appdir);
+    scan_skills_rec(sr4, sr4_lbl, 0, seen_dirs, &nsd, skills, &nsk, 512, dups, &ndup, 128);
     pdp = opendir(pdir_root);
     if (pdp) {
         struct dirent *de;
@@ -2290,7 +2329,7 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
         for (int i = 0; i < nsk; i++) snprintf(needles[i], 128, "/%s/SKILL.md", skills[i].name);
         int sess_scanned = 0;
         time_t cutoff = time(NULL) - (time_t)roi_days * 86400;
-        char bdir[4160]; join_path(bdir, sizeof(bdir), gh, "antigravity-cli/brain");
+        char bdir[4224]; snprintf(bdir, sizeof(bdir), "%s/%s/brain", gh, appdir);
         DIR *bdp = opendir(bdir);
         if (bdp) {
             struct dirent *de;
@@ -2431,10 +2470,10 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
 
     /* 6. Check state hygiene */
     int zc = 0, lc = 0, tl_cnt = 0, tl_large = 0; long long lbytes = 0, tl_bytes = 0, tl_max = 0;
-    char cdir[4160], ldir[4160], bdir[4160];
-    join_path(cdir, sizeof(cdir), gh, "antigravity-cli/crashes");
-    join_path(ldir, sizeof(ldir), gh, "antigravity-cli/log");
-    join_path(bdir, sizeof(bdir), gh, "antigravity-cli/brain");
+    char cdir[4224], ldir[4224], bdir[4224];
+    snprintf(cdir, sizeof(cdir), "%s/%s/crashes", gh, appdir);
+    snprintf(ldir, sizeof(ldir), "%s/%s/log", gh, appdir);
+    snprintf(bdir, sizeof(bdir), "%s/%s/brain", gh, appdir);
     DIR *dp = opendir(cdir);
     if (dp) {
         struct dirent *de;

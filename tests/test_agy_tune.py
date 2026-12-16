@@ -521,5 +521,41 @@ class NativeDiagnosticsTests(unittest.TestCase):
             self.assertEqual(by_name["light-used"]["verdict"], "OK")
             self.assertGreater(out["summary"]["archive_candidate_tokens"], 100)
 
+    def test_portability_desktop_autodetect_and_safe_rm_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome = root / ".gemini"
+            ahome = root / ".agents"
+            ws = root / "ws"
+            sdir = root / "state"
+            custom_tmp = root / "custom_scratch"
+            ws.mkdir(); custom_tmp.mkdir()
+
+            # Simulate Desktop-only install (~/.gemini/antigravity/brain, NO antigravity-cli/)
+            ld = ghome / "antigravity/brain/desk-1/.system_generated/logs"
+            ld.mkdir(parents=True)
+            (ld / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-16T01:00:00Z", "input_tokens": 12000, "cache_read_tokens": 24000, "output_tokens": 200}) + "\n"
+            )
+            cdir = ghome / "antigravity/crashes"
+            cdir.mkdir(parents=True)
+            (cdir / "empty.log").write_bytes(b"")
+
+            env = {"AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(ahome), "AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+            # audit should auto-detect ~/.gemini/antigravity/brain
+            aud = call_json([str(BIN), "audit", "--since", "2026-12-01", "--json"], env_extra=env)
+            self.assertEqual(aud["total_sessions"], 1)
+            # doctor --clean-safe should auto-detect ~/.gemini/antigravity/crashes
+            cln = call_json([str(BIN), "doctor", "--workspace", str(ws), "--clean-safe", "--json"], env_extra=env)
+            self.assertEqual(cln["removed_empty_crashes"], 1)
+
+            # AGY_SAFE_RM_ROOTS allows custom root outside /tmp & cwd; without it, force_ask
+            ext_root = "/opt/agy-custom-scratch"
+            rm_cmd = f"rm -rf {ext_root}/out"
+            blocked = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": rm_cmd}}}), env_extra=env)
+            self.assertEqual(blocked["decision"], "force_ask")
+            allowed = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": rm_cmd}}}), env_extra={**env, "AGY_SAFE_RM_ROOTS": ext_root})
+            self.assertEqual(allowed["decision"], "allow")
+
 if __name__ == "__main__":
     unittest.main()
