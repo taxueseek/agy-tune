@@ -1,4 +1,4 @@
-# AGY Tune Architecture (v1.4.0)
+# AGY Tune Architecture (v1.5.0)
 
 ## 1. First-Principles Cost Model
 

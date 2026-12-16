@@ -8,13 +8,13 @@
 
 ---
 
-## What's New in v1.4.0
+## What's New in v1.5.0
 
-- **Single-Engine Native C99 Core (`bin/agy-tune`)**: Ported `doctor`, `ledger`, and a new 1-shot `check` (`doctor` + `audit` + `status` + `ledger`) into the unified C99 binary, cutting the 4-command diagnostic workflow from **111.4 ms -> 8.2 ms** (**13.6x faster**).
-- **65% Smaller Script Layer**: Deleted 7 duplicated Python/shell mirror scripts (`context_guard.py`, `cmd_guard.py`, `session_start.py`, `audit_context_bloat.py`, `control.py`, `doctor.py`, `run-guard.sh`) and consolidated fallback into a single 130-line `scripts/fallback.py` + zero-fork `skills/agy-tune/scripts/run.sh`.
-- **Fixed `SessionStart` Protojson Contract**: Now emits Antigravity's strict `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` payload so cold sessions actually receive `[agy-tune snapshot]` instead of silently failing protojson deserialization.
-- **Zero-Idle Hook Hygiene**: Merged 5 fragmented `hooks.json` entries into 1 active `agy-tune` group; disabled opt-in `Stop` auto-compact by default (`0 ms/turn` idle overhead until enabled via `compact --enable`); `post-compact` uses stdin `transcriptPath` (CLI / Antigravity 2.0 / IDE) and shortcuts via `stat` file size with zero 64 KB transcript reads on normal turns.
-- **Hot-Path Micro-Optimizations**: Single-pass `scan_file_lb` (no double file open on clamp), fixed-size binary dedup ring (`read-cache-<uid>.bin`), and expanded `doctor` checks for ghost plugins and stacked `run_command` hooks.
+- **Session-Scoped Dedup v2 & Real Savings Accounting**: Full-session deduplication (`TTL=-1`), partial-overlap range trimming via native `overwrite`, per-session cache invalidation on compaction (no cross-session clobbering), and exact `saved_bytes` / `saved_lines` accounting in `events.jsonl` + `audit`.
+- **Long-Context Image Guard (`>=120k`)**: Hard-blocks direct image reads (`PNG`/`JPG`/`WEBP`/`GIF`/`BMP`) once transcript context reaches 120k tokens, guiding delegation to a text-only subagent with zero overhead on normal code reads.
+- **Hardened `SessionStart` & Single-File `post-compact` Ring**: `SessionStart` now scans full directories before sorting and filters out media/binary noise (`BIN_EXTS`); `post-compact` consolidates per-session markers into a fixed 64-slot binary ring (`restore-state.bin`) with incremental tail scans.
+- **Smarter `cmd-guard` & SSD Write-Amplification Protection**: Tracks in-command `mktemp` and `brain/.../scratch` safe temp variables (plus `AGY_SAFE_RM_ROOTS`) to eliminate false-positive `rm -rf` prompts; guards unredirected daemons against `O(T^2)` task-log SSD write amplification; adds `ssd-audit` (SMART + task logs + Codex SQLite + active writer I/O).
+- **Skill ROI 2D Matrix & Cross-Install Auto-Detection**: New `doctor --skill-roi [--days 30]` cross-references skill frontmatter tokens against actual 30-day `read_file` invocations to pinpoint zero-use archive candidates; `get_app_data_dir()` auto-detects both `antigravity-cli` and Desktop (`antigravity`).
 
 ---
 
@@ -77,10 +77,12 @@ sh ~/.gemini/config/plugins/agy-tune/scripts/build-native.sh
 # 1. One-shot baseline (doctor + audit + status + ledger in ~8-11 ms)
 sh ~/.gemini/config/plugins/agy-tune/skills/agy-tune/scripts/run.sh check --workspace "$PWD" --since 7d --agent
 
-# 2. Guard status, instant pause/resume, and safe state cleanup
+# 2. Guard status, instant pause/resume, Skill ROI 2D matrix, SSD audit & safe cleanup
 npx -y agy-tune status
 npx -y agy-tune pause && npx -y agy-tune resume
+npx -y agy-tune doctor --workspace "$PWD" --skill-roi --days 30
 npx -y agy-tune doctor --workspace "$PWD" --clean-safe
+npx -y agy-tune ssd-audit
 
 # 3. Opt-in ACP auto-compact (disabled by default for 0ms Stop overhead)
 npx -y agy-tune compact --dry-run
@@ -101,11 +103,14 @@ npx -y agy-tune ledger show
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | Maximum allowed bytes per `read_file` call (guards minified files) |
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` keeps dedup for the whole session until compaction; `0` disables; positive values set a seconds window |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp` (default, native `overwrite` to 200 lines) or `deny` (hard block) |
+| `AGY_CONTEXT_GUARD_IMG_CTX_TOKENS` | `120000` | Context token threshold above which direct image reads are blocked (set `AGY_CONTEXT_GUARD_ALLOW_LONG_IMG=1` to bypass) |
 | `AGY_CMD_GUARD_DISABLE` | `0` | Set `1` to bypass `run_command` safety guard |
+| `AGY_SAFE_RM_ROOTS` | *(empty)* | Colon-separated extra directories where `rm -rf` is allowed without confirmation |
 | `AGY_AUTO_COMPACT` | `0` | Optional legacy override; `compact --enable` writes the sentinel and activates opt-in ACP auto-compact without env vars |
 | `AGY_POST_COMPACT_DISABLE` | `0` | Set `1` to disable one-shot post-compact workspace restore |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused`, binary dedup cache, `events.jsonl`, and `tuning-ledger.jsonl` |
+| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused`, binary dedup/restore rings, `events.jsonl`, and `tuning-ledger.jsonl` |
 | `AGY_HOME` | `~/.gemini` | Override Antigravity config root for `doctor` and `audit` |
+| `AGY_APP_DATA_DIR` | *(auto)* | Override app subdir under `AGY_HOME` (auto-detects `antigravity-cli` or Desktop `antigravity`) |
 
 ---
 
@@ -136,6 +141,7 @@ agy-tune/
 │   ├── fallback.py              # Minimal 130-line Python fallback when no C compiler is present
 │   ├── auto_compact.py          # Opt-in ACP background compaction worker & hook toggle
 │   ├── bench.py                 # Interleaved A/B benchmark harness
+│   ├── ssd_audit.py             # SSD SMART, task-log, Codex SQLite & writer I/O auditor
 │   ├── cli.js                   # Zero-dependency npm/npx installer & thin dispatcher
 │   ├── pre-commit               # Fast deterministic verification gate (<1s)
 │   └── smoke.sh                 # Restricted-PATH (/usr/bin:/bin) end-to-end smoke test

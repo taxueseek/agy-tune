@@ -8,13 +8,12 @@
 
 ---
 
-## v1.4.0 の主な改善
+## v1.5.0 の主な改善
 
-- **単一ネイティブ C99 エンジン化（`bin/agy-tune`）**：`doctor`、`ledger`、および 1 コマンド統合診断 `check`（`doctor` + `audit` + `status` + `ledger`）を C99 に統合。4 コマンド診断フローを **111.4 ms -> 8.2 ms（13.6 倍高速化）** に短縮。
-- **スクリプト層を 65% 削減**：重複していた 7 本の Python/Shell ミラースクリプトを削除し、130 行の `scripts/fallback.py` とゼロ fork エントリ `skills/agy-tune/scripts/run.sh` に集約。
-- **`SessionStart` の protojson 契約修正**：Antigravity 準拠の `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` を出力するように修正し、コールドスタート時のワークスペーススナップショット注入を有効化。
-- **アイドル Hook のゼロオーバーヘッド化**：`hooks.json` を 1 つの `agy-tune` グループに統合。`Stop` 自動圧縮はデフォルト無効（**0 ms/ターン**、`compact --enable` で有効化）。`post-compact` は stdin の `transcriptPath` を優先し、`stat` サイズ短絡により通常ターンの 64 KB 読み込みを廃止。
-- **ホットパス最適化**：`read_file` の単一パス走査（clamp 時の二重 open 廃止）、固定長バイナリ重複排除キャッシュ（`read-cache-<uid>.bin`）、`doctor` へのゴーストプラグイン・重複 `run_command` Hook 検知を追加。
+- **セッション重複排除 v2 と正確な節約統計**：セッション全体で有効な重複排除（`TTL=-1`）、部分重複の自動トリム、圧縮時のセッション単位キャッシュ削除、および `saved_bytes` / `saved_lines` の実測記録に対応。
+- **長コンテキスト画像ガード（`>=120k`）**：120k tokens 以上での直接画像読み込みをブロックし、サブエージェント委譲を案内（通常のコード読み込みはオーバーヘッドゼロ）。
+- **`SessionStart` 強化と単一ファイル `post-compact` リング**：全件走査＋メディア除外、`restore-state.bin`（64 スロット固定長リング）＋差分スキャンでディスク I/O を最小化。
+- **`cmd-guard` 一時変数追跡・SSD 保護・`--skill-roi`**：`mktemp` / `brain/.../scratch` 一時変数と `AGY_SAFE_RM_ROOTS` で誤検知を解消、`ssd-audit`・`doctor --skill-roi`・CLI / Desktop 自動検出を追加。
 
 ---
 
@@ -48,10 +47,12 @@ npx -y agy-tune install
 # 1. ワンショット統合診断（~8-11 ms）
 sh ~/.gemini/config/plugins/agy-tune/skills/agy-tune/scripts/run.sh check --workspace "$PWD" --since 7d --agent
 
-# 2. ステータス確認・一時停止/再開・ログの安全クリーンアップ
+# 2. ステータス確認・一時停止/再開・Skill ROI・SSD 監査・安全クリーンアップ
 npx -y agy-tune status
 npx -y agy-tune pause && npx -y agy-tune resume
+npx -y agy-tune doctor --workspace "$PWD" --skill-roi --days 30
 npx -y agy-tune doctor --workspace "$PWD" --clean-safe
+npx -y agy-tune ssd-audit
 
 # 3. オプトイン ACP 自動圧縮の有効化・無効化
 npx -y agy-tune compact --dry-run
