@@ -18,12 +18,12 @@
 #define DEF_MAX_LINES 250
 #define DEF_CLAMP_LINES 200
 #define DEF_MAX_BYTES 32768
-#define DEF_DEDUP_SEC 60
+#define DEF_DEDUP_SEC -1
 #define EVENT_ROTATE_BYTES 262144
-#define MAX_CACHE_ENTRIES 64
+#define MAX_CACHE_ENTRIES 128
 #define SNAP_MAX_BYTES 800
-#define AUDIT_CACHE_MAGIC 0x41475931u
-#define DEDUP_BIN_MAGIC 0x41474432u
+#define AUDIT_CACHE_MAGIC 0x41475932u
+#define DEDUP_BIN_MAGIC 0x41474433u
 
 static const char *const BIN_EXTS[] = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL};
 static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
@@ -73,6 +73,14 @@ static void get_state_dir(char *out, size_t cap, bool create) {
         }
     }
     if (create) mkdir(out, 0700);
+}
+
+static bool auto_compact_enabled(const char *sd) {
+    if (env_truthy("AGY_AUTO_COMPACT_DISABLE") || env_truthy("AGY_COMPACT_DISABLE")) return false;
+    if (env_truthy("AGY_AUTO_COMPACT")) return true;
+    if (!sd || !*sd) return false;
+    char sent[4160]; join_path(sent, sizeof(sent), sd, "auto-compact.enabled");
+    return access(sent, F_OK) == 0;
 }
 
 static void fprint_jstr(FILE *fp, const char *s, size_t maxc) {
@@ -175,9 +183,15 @@ static bool jval_bool(const char *v, bool *o) {
 }
 
 /* ==== 1. PRETOOLUSE CONTEXT-GUARD ==== */
-typedef struct { long long ts, mtime, size; long s, e; char sess[96], path[1024]; } CacheEnt;
+typedef struct { uint64_t sess, path; long long ts, mtime, size, s, e; } CacheEnt;
 
-static void append_event(const char *act, const char *bn, long s, long e, const char *rsn) {
+static uint64_t hash64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) { h ^= *p; h *= 1099511628211ULL; }
+    return h ? h : 1;
+}
+
+static void append_event_saved(const char *act, const char *bn, long s, long e, const char *rsn, long saved_bytes, long saved_lines) {
     char sdir[4096], lp[4160]; get_state_dir(sdir, sizeof(sdir), true); join_path(lp, sizeof(lp), sdir, "events.jsonl");
     struct stat st;
     if (stat(lp, &st) == 0 && (long long)st.st_size >= EVENT_ROTATE_BYTES) {
@@ -187,26 +201,53 @@ static void append_event(const char *act, const char *bn, long s, long e, const 
     fprintf(fp, "{\"ts\":%lld,\"action\":\"", (long long)time(NULL)); fprint_jstr(fp, act, 32);
     fputs("\",\"file\":\"", fp); fprint_jstr(fp, bn?bn:"", 256);
     fprintf(fp, "\",\"start\":%ld,\"end\":%ld,\"reason\":\"", s, e); fprint_jstr(fp, rsn?rsn:"", 200);
-    fputs("\"}\n", fp); fclose(fp);
+    if (saved_bytes > 0 || saved_lines > 0) fprintf(fp, "\",\"bytes\":%ld,\"lines\":%ld", saved_bytes, saved_lines);
+    else fputs("\"", fp);
+    fputs("}\n", fp); fclose(fp);
 }
-static void emit_deny(const char *act, const char *bn, long s, long e, const char *rsn) {
-    append_event(act, bn, s, e, rsn);
+static void append_event(const char *act, const char *bn, long s, long e, const char *rsn) {
+    append_event_saved(act, bn, s, e, rsn, 0, 0);
+}
+static void emit_deny(const char *act, const char *bn, long s, long e, const char *rsn, long saved_bytes, long saved_lines) {
+    append_event_saved(act, bn, s, e, rsn, saved_bytes, saved_lines);
     fputs("{\"decision\":\"deny\",\"reason\":\"", stdout); fprint_jstr(stdout, rsn, 2048); puts("\"}");
 }
-static void emit_clamp(const char *bn, long s, long e, const char *rsn) {
-    append_event("clamp", bn, s, e, rsn);
+static void emit_clamp(const char *bn, long s, long e, const char *rsn, long saved_bytes, long saved_lines) {
+    append_event_saved("clamp", bn, s, e, rsn, saved_bytes, saved_lines);
     printf("{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n", s, e);
 }
 
 typedef struct { uint32_t magic, count; CacheEnt ents[MAX_CACHE_ENTRIES]; } DedupFile;
 
-static bool check_dedup(const char *sess, const char *path, long s, long e, long long mt, long long sz, long win, long *ds, long *de, long long *age) {
-    if (win <= 0) return false;
-    char cp[4160]; const char *ov = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
-    if (ov && *ov) snprintf(cp, sizeof(cp), "%s", ov);
-    else { char sd[4096], fn[64]; get_state_dir(sd, sizeof(sd), true); snprintf(fn, sizeof(fn), "read-cache-%lu.bin", (unsigned long)getuid()); join_path(cp, sizeof(cp), sd, fn); }
-    int fd = open(cp, O_RDWR | O_CREAT, 0600); if (fd < 0) return false;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return false; }
+static bool dedup_cache_path(char *cp, size_t cap) {
+    const char *ov = getenv("AGY_CONTEXT_GUARD_CACHE_FILE");
+    if (ov && *ov) { snprintf(cp, cap, "%s", ov); return true; }
+    char sd[4096], fn[64]; get_state_dir(sd, sizeof(sd), true);
+    snprintf(fn, sizeof(fn), "read-cache-%lu.bin", (unsigned long)getuid());
+    join_path(cp, cap, sd, fn);
+    return true;
+}
+
+static void clear_dedup_cache(void) {
+    char cp[4160]; if (dedup_cache_path(cp, sizeof(cp))) unlink(cp);
+}
+
+static CacheEnt *dedup_find_cover(DedupFile *df, int n, uint64_t sh, uint64_t ph, long long mt, long long sz, long p) {
+    for (int i = n - 1; i >= 0; i--) {
+        CacheEnt *c = &df->ents[i];
+        if (c->sess == sh && c->path == ph && c->mtime == mt && c->size == sz && c->s <= p && c->e >= p) return c;
+    }
+    return NULL;
+}
+
+typedef struct { int mode; long cover_s, cover_e, trim_s, trim_e; long long age; } DedupHit;
+/* mode: 0 = no overlap (range recorded), 1 = fully covered, 2 = partially covered (read trim_s..trim_e) */
+static DedupHit check_dedup_record(const char *sess, const char *path, long s, long e, long long mt, long long sz, long ttl) {
+    DedupHit out; memset(&out, 0, sizeof(out)); out.trim_s = s; out.trim_e = e;
+    if (ttl == 0) return out;
+    char cp[4160]; dedup_cache_path(cp, sizeof(cp));
+    int fd = open(cp, O_RDWR | O_CREAT, 0600); if (fd < 0) return out;
+    flock(fd, LOCK_EX);
     DedupFile df; memset(&df, 0, sizeof(df));
     ssize_t rd = pread(fd, &df, sizeof(df), 0);
     int n = 0; long long now = (long long)time(NULL);
@@ -214,27 +255,43 @@ static bool check_dedup(const char *sess, const char *path, long s, long e, long
         int raw_n = (int)(df.count < MAX_CACHE_ENTRIES ? df.count : MAX_CACHE_ENTRIES);
         for (int i = 0; i < raw_n; i++) {
             CacheEnt *ce = &df.ents[i];
-            if (now - ce->ts <= win && now >= ce->ts - 5) {
+            if (now >= ce->ts - 5 && (ttl < 0 || now - ce->ts <= ttl)) {
                 if (n != i) df.ents[n] = *ce;
                 n++;
             }
         }
     }
-    bool hit = false;
-    for (int i = n - 1; i >= 0; i--) {
-        if (!strcmp(df.ents[i].sess, sess) && !strcmp(df.ents[i].path, path) && df.ents[i].mtime == mt && df.ents[i].size == sz && df.ents[i].s <= s && df.ents[i].e >= e) {
-            *ds = df.ents[i].s; *de = df.ents[i].e; *age = now >= df.ents[i].ts ? now - df.ents[i].ts : 0; hit = true; break;
-        }
+    uint64_t sh = hash64(sess ? sess : ""), ph = hash64(path ? path : "");
+    long p = s; CacheEnt *first_cover = NULL;
+    while (p <= e) {
+        CacheEnt *ce = dedup_find_cover(&df, n, sh, ph, mt, sz, p);
+        if (!ce) break;
+        if (!first_cover) first_cover = ce;
+        if (ce->e >= e) { p = e + 1; break; }
+        p = (long)ce->e + 1;
     }
-    if (!hit) {
-        if (n >= MAX_CACHE_ENTRIES) { memmove(df.ents, df.ents + 1, (MAX_CACHE_ENTRIES - 1) * sizeof(CacheEnt)); n = MAX_CACHE_ENTRIES - 1; }
-        CacheEnt *ce = &df.ents[n++]; memset(ce, 0, sizeof(*ce));
-        ce->ts = now; ce->s = s; ce->e = e; ce->mtime = mt; ce->size = sz;
-        snprintf(ce->sess, sizeof(ce->sess), "%s", sess); snprintf(ce->path, sizeof(ce->path), "%s", path);
-        df.magic = DEDUP_BIN_MAGIC; df.count = (uint32_t)n;
-        ssize_t wr = pwrite(fd, &df, 2 * sizeof(uint32_t) + (size_t)n * sizeof(CacheEnt), 0); (void)wr;
+    if (p > e) {
+        out.mode = 1;
+        if (first_cover) { out.cover_s = (long)first_cover->s; out.cover_e = (long)first_cover->e; out.age = now >= first_cover->ts ? now - first_cover->ts : 0; }
+        flock(fd, LOCK_UN); close(fd); return out;
     }
-    flock(fd, LOCK_UN); close(fd); return hit;
+    long us = p, ue = p;
+    while (ue < e) {
+        CacheEnt *ce = dedup_find_cover(&df, n, sh, ph, mt, sz, ue + 1);
+        if (ce) break;
+        ue++;
+    }
+    long rs = s, re_ = e;
+    if (!(us == s && ue == e)) { out.mode = 2; out.trim_s = us; out.trim_e = ue; rs = us; re_ = ue; }
+    if (n >= MAX_CACHE_ENTRIES) { memmove(df.ents, df.ents + 1, (MAX_CACHE_ENTRIES - 1) * sizeof(CacheEnt)); n = MAX_CACHE_ENTRIES - 1; }
+    CacheEnt *ne = &df.ents[n++]; memset(ne, 0, sizeof(*ne));
+    ne->sess = sh; ne->path = ph; ne->ts = now; ne->mtime = mt; ne->size = sz; ne->s = rs; ne->e = re_;
+    df.magic = DEDUP_BIN_MAGIC; df.count = (uint32_t)n;
+    size_t wl = 2 * sizeof(uint32_t) + (size_t)n * sizeof(CacheEnt);
+    ssize_t wr = pwrite(fd, &df, wl, 0); (void)wr;
+    if (ftruncate(fd, (off_t)wl) != 0) { /* best-effort shrink */ }
+    flock(fd, LOCK_UN); close(fd);
+    return out;
 }
 
 static void scan_file_lb(const char *path, long stop_l, long stop_b, long cl_span, long *ol, long *ob, long *ocl_b) {
@@ -247,6 +304,7 @@ static void scan_file_lb(const char *path, long stop_l, long stop_b, long cl_spa
             if (b[i] == '\n') l++;
         }
         lnl = (b[r - 1] == '\n');
+        if (cl_span > 0 && cb > stop_b) break; /* first cl_span lines already exceed max bytes: clamp is impossible */
         if (l > stop_l && by > stop_b && l >= cl_span) break;
     }
     if (by > 0 && !lnl) l++;
@@ -295,54 +353,87 @@ static int cmd_guard(void) {
     struct stat st; if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { puts("{\"decision\":\"allow\"}"); return 0; }
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1);
     long mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
-    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0);
+    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, -1);
     const char *me = getenv("AGY_CONTEXT_GUARD_MODE"); bool clamp = !(me && !strcasecmp(me, "deny"));
     const char *bn = base_name(path); char msg[1600];
 
     if (has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
     if ((hs && s_l <= 0) || (he && e_l <= 0) || (hs && he && s_l > e_l)) {
         snprintf(msg, sizeof(msg), "context-guard: invalid range %ld-%ld for %s. Next: use 1-based StartLine<=EndLine.", s_l, e_l, bn);
-        emit_deny("deny", bn, s_l, e_l, msg); return 0;
+        emit_deny("deny", bn, s_l, e_l, msg, 0, 0); return 0;
     }
+    if (hb) { puts("{\"decision\":\"allow\"}"); return 0; }
 
     long eff_s = hs ? s_l : 1, eff_e = e_l, cl_span = DEF_CLAMP_LINES < ml ? DEF_CLAMP_LINES : ml;
-    if (!hb && !hs && !he) {
+    bool need_clamp = false;
+    long saved_clamp_bytes = 0, saved_clamp_lines = 0;
+    const char *clamp_reason = NULL;
+
+    if (!hs && !he) {
         long fl = 0, fb = 0, cl_b = 0; scan_file_lb(path, ml, mb, cl_span, &fl, &fb, &cl_b);
         if (fl > ml) {
-            if (clamp && cl_b <= mb) { emit_clamp(bn, 1, cl_span, "clamped unbounded read"); return 0; }
-            snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.", bn, ml);
-            emit_deny("deny", bn, 1, fl, msg); return 0;
+            if (clamp && cl_b <= mb) {
+                eff_s = 1; eff_e = cl_span; need_clamp = true; clamp_reason = "clamped unbounded read";
+                saved_clamp_bytes = (long)st.st_size > cl_b ? (long)st.st_size - cl_b : 0;
+            } else {
+                snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.", bn, ml);
+                emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
+            }
+        } else if (fb > mb) {
+            snprintf(msg, sizeof(msg), "context-guard: %s is %ldB (>%ldB, minified). Next: use rg/jq/head -c.", bn, (long)st.st_size, mb);
+            emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
+        } else {
+            eff_e = fl > 0 ? fl : 1;
         }
-        if (fb > mb) {
-            snprintf(msg, sizeof(msg), "context-guard: %s is %ldB (>%ldB, minified). Next: use rg/jq/head -c.", bn, fb, mb);
-            emit_deny("deny", bn, 1, fl, msg); return 0;
-        }
-        eff_e = fl > 0 ? fl : 1;
-    } else if (!hb && he) {
+    } else if (he) {
         long sp = eff_e - eff_s + 1;
         if (sp > ml) {
             long ce = eff_s + cl_span - 1;
-            if (clamp && range_bytes_cap(path, eff_s, ce, mb) <= mb) { emit_clamp(bn, eff_s, ce, "clamped oversized span"); return 0; }
-            snprintf(msg, sizeof(msg), "context-guard: span %ld-%ld (%ldL) >%ldL on %s. Next: read <=200L.", eff_s, eff_e, sp, ml, bn);
-            emit_deny("deny", bn, eff_s, eff_e, msg); return 0;
-        }
-        if (range_bytes_cap(path, eff_s, eff_e, mb) > mb) {
+            long cl_b = range_bytes_cap(path, eff_s, ce, mb);
+            long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
+            if (clamp && cl_b <= mb) {
+                eff_e = ce; need_clamp = true; clamp_reason = "clamped oversized span";
+                saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
+                saved_clamp_lines = sp > cl_span ? sp - cl_span : 0;
+            } else {
+                snprintf(msg, sizeof(msg), "context-guard: span %ld-%ld (%ldL) >%ldL on %s. Next: read <=200L.", eff_s, eff_e, sp, ml, bn);
+                emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
+            }
+        } else if (range_bytes_cap(path, eff_s, eff_e, mb) > mb) {
+            long saved_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
             snprintf(msg, sizeof(msg), "context-guard: slice %ld-%ld of %s >%ldB. Next: narrow range or use rg.", eff_s, eff_e, bn, mb);
-            emit_deny("deny", bn, eff_s, eff_e, msg); return 0;
+            emit_deny("deny", bn, eff_s, eff_e, msg, saved_b, sp); return 0;
         }
-    } else if (!hb && hs && !he) {
+    } else {
         long ce = eff_s + cl_span - 1;
-        if (clamp && range_bytes_cap(path, eff_s, ce, mb) <= mb) { emit_clamp(bn, eff_s, ce, "clamped open-ended read"); return 0; }
-        snprintf(msg, sizeof(msg), "context-guard: open-ended StartLine=%ld on %s. Next: set EndLine<=%ld.", eff_s, bn, ce);
-        emit_deny("deny", bn, eff_s, 0, msg); return 0;
-    }
-    if (!hb && eff_e > 0) {
-        long d_s = 0, d_e = 0; long long age = 0;
-        if (check_dedup(sess, path, eff_s, eff_e, (long long)st.st_mtime, (long long)st.st_size, ds, &d_s, &d_e, &age)) {
-            snprintf(msg, sizeof(msg), "context-guard: duplicate read of %s lines %ld-%ld (covered by %ld-%ld %llds ago). Next: reuse context.", bn, eff_s, eff_e, d_s, d_e, age);
-            emit_deny("dedup", bn, eff_s, eff_e, msg); return 0;
+        long cl_b = range_bytes_cap(path, eff_s, ce, mb);
+        long req_b = range_bytes_cap(path, eff_s, 2000000000L, 1024 * 1024);
+        if (clamp && cl_b <= mb) {
+            eff_e = ce; need_clamp = true; clamp_reason = "clamped open-ended read";
+            saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
+        } else {
+            snprintf(msg, sizeof(msg), "context-guard: open-ended StartLine=%ld on %s. Next: set EndLine<=%ld.", eff_s, bn, ce);
+            emit_deny("deny", bn, eff_s, 0, msg, req_b, 0); return 0;
         }
     }
+
+    long req_bytes = range_bytes_cap(path, eff_s, eff_e, mb + 1);
+    if (req_bytes > mb) req_bytes = mb + 1;
+    DedupHit dh = check_dedup_record(sess, path, eff_s, eff_e, (long long)st.st_mtime, (long long)st.st_size, ds);
+    if (dh.mode == 1) {
+        snprintf(msg, sizeof(msg), "context-guard: duplicate read of %s lines %ld-%ld (covered by %ld-%ld %llds ago). Next: reuse context.", bn, eff_s, eff_e, dh.cover_s, dh.cover_e, dh.age);
+        emit_deny("dedup", bn, eff_s, eff_e, msg, req_bytes, eff_e - eff_s + 1); return 0;
+    }
+    if (dh.mode == 2) {
+        long new_b = range_bytes_cap(path, dh.trim_s, dh.trim_e, mb + 1);
+        long saved_b = req_bytes > new_b ? req_bytes - new_b : 0;
+        long saved_l = (eff_e - eff_s + 1) - (dh.trim_e - dh.trim_s + 1);
+        snprintf(msg, sizeof(msg), "context-guard: trimmed duplicate lines %ld-%ld of %s; reading %ld-%ld. Next: reuse context.", eff_s, eff_e, bn, dh.trim_s, dh.trim_e);
+        append_event_saved("dedup", bn, dh.trim_s, dh.trim_e, msg, saved_b, saved_l > 0 ? saved_l : 0);
+        printf("{\"decision\":\"allow\",\"overwrite\":{\"StartLine\":%ld,\"EndLine\":%ld}}\n", dh.trim_s, dh.trim_e);
+        return 0;
+    }
+    if (need_clamp) { emit_clamp(bn, eff_s, eff_e, clamp_reason, saved_clamp_bytes, saved_clamp_lines); return 0; }
     puts("{\"decision\":\"allow\"}"); return 0;
 }
 
@@ -499,7 +590,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     int shown = (tail <= 0) ? 0 : (rcnt < rcap ? rcnt : rcap), si = rcnt > rcap ? rcnt - rcap : 0;
     const char *mode = getenv("AGY_CONTEXT_GUARD_MODE"); if (!mode || !*mode) mode = "clamp";
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1), mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
-    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, 0);
+    long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, -1);
     if (aa) {
         printf("{\"state\":\"%s\",\"runtime\":\"native-c\",\"mode\":\"", paused?"paused":"active");
         fprint_jstr(stdout, mode, 64);
@@ -515,7 +606,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
         fprint_jstr(stdout, mode, 64);
         printf("\",\"max_lines\":%ld,\"max_bytes\":%ld,\"dedup_sec\":%ld,\"cmd_guard\":%s,\"auto_compact\":%s,\"post_compact\":%s},\"event_counts\":{\"clamp\": %d, \"deny\": %d, \"dedup\": %d, \"cmd_deny\": %d, \"cmd_ask\": %d, \"compact\": %d, \"post_compact\": %d},\"recent_events\":[",
                ml, mb, ds,
-               env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", env_truthy("AGY_AUTO_COMPACT")?"true":"false",
+               env_truthy("AGY_CMD_GUARD_DISABLE")?"false":"true", auto_compact_enabled(sd)?"true":"false",
                env_truthy("AGY_POST_COMPACT_DISABLE")?"false":"true",
                cc, cd, cu, ccd, cca, ccp, cpc);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; printf("%s{\"ts\":%lld,\"action\":\"%s\",\"file\":\"", i?",":"", r->ts, r->act); fprint_jstr(stdout, r->file, 128); printf("\",\"start\":%ld,\"end\":%ld}", r->s, r->e); }
@@ -523,6 +614,7 @@ static int cmd_status(int tail, bool aj, bool aa) {
     }
     printf("AGY Tune Guard Status: %s (native-c, mode=%s)\n  State dir : %s\n  Limits    : max_lines=%ld, max_bytes=%ld, dedup_sec=%ld\n  Events    : clamp=%d, deny=%d, dedup=%d, cmd_deny=%d, cmd_ask=%d, compact=%d, post_compact=%d\n",
            paused?"paused":"active", mode, sd, ml, mb, ds, cc, cd, cu, ccd, cca, ccp, cpc);
+    printf("  AutoCompact: %s\n", auto_compact_enabled(sd) ? "enabled" : "disabled");
     if (shown) {
         printf("  Recent (%d):\n", shown);
         for (int i = 0; i < shown; i++) { EvRec *r=&ring[(si+i)%rcap]; time_t tt=(time_t)r->ts; struct tm t; localtime_r(&tt,&t); printf("    [%02d:%02d:%02d] %s %s (%ld-%ld)\n", t.tm_hour, t.tm_min, t.tm_sec, r->act, r->file, r->s, r->e); }
@@ -673,6 +765,37 @@ static void resolve_since_date(const char *raw, char *out, size_t cap) {
     snprintf(out, cap, "%s", raw);
 }
 
+typedef struct { int clamp, deny, dedup, legacy; long long bytes, lines; } GuardEventStats;
+
+static void audit_events_since(const char *since, GuardEventStats *st) {
+    memset(st, 0, sizeof(*st));
+    char sd[4096]; get_state_dir(sd, sizeof(sd), false); if (!sd[0]) return;
+    const char *names[] = {"events.jsonl", "events.previous.jsonl", NULL};
+    for (int i = 0; names[i]; i++) {
+        char ep[4200]; join_path(ep, sizeof(ep), sd, names[i]);
+        FILE *f = fopen(ep, "r"); if (!f) continue;
+        char *ln = NULL; size_t cap = 0; ssize_t nr;
+        while ((nr = getline(&ln, &cap, f)) > 0) {
+            (void)nr;
+            char act[24] = "";
+            if (!fast_str(ln, "\"action\":", act, sizeof(act))) continue;
+            int kind = !strcmp(act, "clamp") ? 0 : !strcmp(act, "deny") ? 1 : !strcmp(act, "dedup") ? 2 : -1;
+            if (kind < 0) continue;
+            long ts = 0;
+            if (!fast_long(ln, "\"ts\":", &ts)) continue;
+            time_t tt = (time_t)ts; struct tm tv;
+            if (!localtime_r(&tt, &tv)) continue;
+            char d[16]; strftime(d, sizeof(d), "%Y-%m-%d", &tv);
+            if (strcmp(d, since) < 0) continue;
+            long b = 0, l = 0; bool hb = fast_long(ln, "\"bytes\":", &b);
+            fast_long(ln, "\"lines\":", &l);
+            if (kind == 0) st->clamp++; else if (kind == 1) st->deny++; else st->dedup++;
+            if (hb) { st->bytes += b; st->lines += l; } else st->legacy++;
+        }
+        free(ln); fclose(f);
+    }
+}
+
 static int cmd_audit(int argc, char **argv) {
     const char *since_raw = "2026-01-01"; int top = 8; bool aj = false, aa = false;
     for (int i = 0; i < argc; i++) {
@@ -710,7 +833,10 @@ static int cmd_audit(int argc, char **argv) {
         while ((de = readdir(dp))) {
             if (de->d_name[0] == '.') continue;
             char tp[4200]; snprintf(tp, sizeof(tp), "%s/%s/.system_generated/logs/transcript.jsonl", bdir, de->d_name);
-            struct stat st; if (stat(tp, &st) != 0) continue;
+            char tpf[4200]; snprintf(tpf, sizeof(tpf), "%s/%s/.system_generated/logs/transcript_full.jsonl", bdir, de->d_name);
+            struct stat st;
+            if (stat(tpf, &st) == 0) snprintf(tp, sizeof(tp), "%s", tpf);
+            else if (stat(tp, &st) != 0) continue;
             SessRow cur, key; memset(&key, 0, sizeof(key)); snprintf(key.conv_id, sizeof(key.conv_id), "%.39s", de->d_name);
             SessRow *hit = cached ? bsearch(&key, cached, ccnt, sizeof(SessRow), cmp_rcid) : NULL;
             bool ok = false;
@@ -764,14 +890,15 @@ static int cmd_audit(int argc, char **argv) {
     }
     qsort(coding, ncod, sizeof(SessRow), cmp_rctx);
     double cpct = (s_in+s_ca) ? (double)s_ca*100.0/(double)(s_in+s_ca) : 0.0;
-    long long saved = (long long)(gclm+gden)*2500, quota = (long long)((double)s_in+0.1*(double)s_ca+5.0*(double)s_out);
+    GuardEventStats evs; audit_events_since(since, &evs);
+    long long saved = evs.bytes / 4, quota = (long long)((double)s_in+0.1*(double)s_ca+5.0*(double)s_out);
 
     if (aa || aj) {
         printf("{\"since\":\"%s\",\"total_sessions\":%zu,\"coding_sessions\":%zu,\"first_turn_ctx_median\":%ld,\"first_edit_ctx_avg\":%ld,\"first_edit_ctx_median\":%ld,\"first_edit_ctx_p90\":%ld,", since, rcnt, ncod, ft_med, fe_avg, fe_med, fe_p90);
         if (ht) printf("\"trend\":{\"earlier_sessions\":%zu,\"recent_sessions\":%zu,\"earlier_first_edit_median\":%ld,\"recent_first_edit_median\":%ld,\"delta_pct\":%.1f},", en, rn, em, rm, dpct);
         else fputs("\"trend\":null,", stdout);
-        printf("\"parallel_gt3_sessions\":%d,\"unbounded_gt200_reads\":%d,\"oversized_gt250_slices\":%d,\"work_efficiently_reminders\":%d,\"total_cmds\":%d,\"unthrottled_cmds\":%d,\"guard_denies\":%d,\"guard_clamps\":%d,\"guard_retries\":%d,\"est_guard_saved_tokens\":%lld,\"cache_hit_pct\":%.1f,\"est_billable_quota\":%lld,\"long_ctx_image_reads\":%d,\"output_spills\":%d,\"stalls_gt60s\":%d,\"tool_output_share_pct\":{",
-               par3, unb, sp250, rem, tcmd, ucmd, gden, gclm, gret, saved, cpct, quota, limg, spl, stl);
+        printf("\"parallel_gt3_sessions\":%d,\"unbounded_gt200_reads\":%d,\"oversized_gt250_slices\":%d,\"work_efficiently_reminders\":%d,\"total_cmds\":%d,\"unthrottled_cmds\":%d,\"guard_denies\":%d,\"guard_clamps\":%d,\"guard_retries\":%d,\"est_guard_saved_tokens\":%lld,\"guard_events\":{\"clamp\":%d,\"deny\":%d,\"dedup\":%d,\"saved_bytes\":%lld,\"saved_lines\":%lld,\"saved_tokens_est\":%lld,\"legacy\":%d},\"cache_hit_pct\":%.1f,\"est_billable_quota\":%lld,\"long_ctx_image_reads\":%d,\"output_spills\":%d,\"stalls_gt60s\":%d,\"tool_output_share_pct\":{",
+               par3, unb, sp250, rem, tcmd, ucmd, gden, gclm, gret, saved, evs.clamp, evs.deny, evs.dedup, evs.bytes, evs.lines, saved, evs.legacy, cpct, quota, limg, spl, stl);
         for (int b=0;b<T_CNT;b++) printf("%s\"%s\":%.1f", b?",":"", T_NAMES[b], tot_c?(double)tch[b]*100.0/(double)tot_c:0.0);
         fputs("},\"top_sessions\":[", stdout);
         int lim = (int)ncod < (aa?5:top) ? (int)ncod : (aa?5:top);
@@ -787,7 +914,8 @@ static int cmd_audit(int argc, char **argv) {
             }
             printf("  Unbounded >200L text reads: %d, Oversized >250L slices: %d\n", unb, sp250);
             printf("  Commands: %d total, %d unthrottled; work_efficiently reminders: %d\n", tcmd, ucmd, rem);
-            printf("  context-guard hits: clamps=%d, denies=%d, same-file retries=%d, est saved~%.1fk tokens\n", gclm, gden, gret, saved/1000.0);
+            printf("  context-guard transcript hits: clamps=%d, denies=%d, same-file retries=%d\n", gclm, gden, gret);
+            printf("  context-guard events (since %s): clamp=%d, deny=%d, dedup=%d, saved~%.1fk tokens (%.1f KB, %lld lines; %d legacy without byte accounting)\n", since, evs.clamp, evs.deny, evs.dedup, saved/1000.0, evs.bytes/1024.0, evs.lines, evs.legacy);
             printf("  Cache & Quota: cache_hit=%.1f%%, stalls(>60s)=%d, long_ctx_imgs=%d, spills=%d, est_quota~%.2fM eq\n", cpct, stl, limg, spl, (double)quota/1e6);
             if (ht) printf("  Period trend (first-edit median): earlier(%zu)=%.1fk -> recent(%zu)=%.1fk (%+.1f%%)\n", en, em/1000.0, rn, rm/1000.0, dpct);
             if (ncod && top > 0) {
@@ -1096,8 +1224,9 @@ static int cmd_shell_guard(void) {
 
 /* ==== 6. OPT-IN STOP-HOOK HIGH-CONTEXT AUTO-COMPACT (~2ms fast path) ==== */
 static int cmd_stop_compact(const char *argv0) {
-    if (!env_truthy("AGY_AUTO_COMPACT")) { puts("{}"); return 0; }
-    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false); join_path(sent, sizeof(sent), sd, "paused");
+    char sd[4096], sent[4128]; get_state_dir(sd, sizeof(sd), false);
+    if (!auto_compact_enabled(sd)) { puts("{}"); return 0; }
+    join_path(sent, sizeof(sent), sd, "paused");
     if (access(sent, F_OK) == 0) { puts("{}"); return 0; }
 
     long thresh = env_long("AGY_COMPACT_IMMEDIATE_TOKENS", 220000, 0);
@@ -1182,6 +1311,10 @@ static int cmd_stop_compact(const char *argv0) {
     free(buf);
 
     if (used_tok >= thresh && !already_compacted) {
+        char cid12[16], rsn[96];
+        snprintf(cid12, sizeof(cid12), "%.12s", cid);
+        snprintf(rsn, sizeof(rsn), "auto-compact threshold %ld reached at %ld tok", thresh, used_tok);
+        append_event("compact_trigger", cid12, used_tok, 0, rsn);
         char script[4096] = "./scripts/auto_compact.py";
         char self_rp[4096];
         if (argv0 && realpath(argv0, self_rp)) {
@@ -1193,7 +1326,8 @@ static int cmd_stop_compact(const char *argv0) {
             setsid();
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
-            sleep(3);
+            long delay = env_long("AGY_COMPACT_DELAY_SEC", 3, 0);
+            if (delay > 0) sleep((unsigned int)delay);
             char th_s[32]; snprintf(th_s, sizeof(th_s), "%ld", thresh);
             static const char *const PYS[] = {"/opt/homebrew/bin/python3","/usr/local/bin/python3","/usr/bin/python3",NULL};
             for (int i = 0; PYS[i]; i++) {
@@ -1318,6 +1452,7 @@ static int cmd_post_compact(void) {
         sf = fopen(sfile, "w"); if (sf) { fprintf(sf, "%ld %lld\n", prev_step, fsz_ll); fclose(sf); }
         puts("{}"); return 0;
     }
+    clear_dedup_cache(); /* context was compacted: previous read-cache entries no longer exist in-context */
 
     /* Scan up to 256 KB before CHECKPOINT for recent existing edited/read files */
     long scan_start = ckpt_byte_end > 262144 ? ckpt_byte_end - 262144 : 0;
@@ -1924,7 +2059,7 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
         }
         closedir(pdp);
     }
-    bool ask_fb = false; char wilds[256] = ""; int nwild = 0, run_cmd_hooks = 0;
+    bool ask_fb = false; char wilds[256] = "", life_names[256] = ""; int nwild = 0, run_cmd_hooks = 0, nlife_global = 0;
     for (int i = 0; i < nhf; i++) {
         char *ht = read_file_all(hfiles[i], 131072, NULL); if (!ht) continue;
         if (strstr(ht, "\"decision\":\"ask\"") && strstr(ht, "else")) ask_fb = true;
@@ -1955,6 +2090,20 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
                             }
                         }
                     }
+                    const char *levs[] = {"PreInvocation", "PostInvocation", "Stop", "SessionStart", "UserPromptSubmit", "PreCompact", NULL};
+                    for (int e = 0; levs[e]; e++) {
+                        const char *arr = jobj_get(grp, levs[e]);
+                        if (!arr || *arr != '[') continue;
+                        const char *q = skip_ws(arr + 1); int cnt = 0;
+                        while (*q && *q != ']') {
+                            if (*q == '{') cnt++;
+                            q = skip_jval(q); if (!q) break; q = skip_ws(q); if (*q == ',') q = skip_ws(q + 1);
+                        }
+                        if (cnt > 0 && i == 0) {
+                            nlife_global += cnt;
+                            if (strlen(life_names) < 200) { if (life_names[0]) strcat(life_names, ", "); strncat(life_names, gn, 40); strcat(life_names, ":"); strncat(life_names, levs[e], 20); }
+                        }
+                    }
                 }
                 p = skip_jval(grp); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
             }
@@ -1963,7 +2112,8 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
     }
     if (ask_fb) add_finding(findings, &nf, 128, "MEDIUM", "hooks", "Global hooks.json falls back to {\"decision\":\"ask\"}.", "Change fallback branch to '{}'.", 0, 0, "SAFE_REVERSIBLE");
     if (nwild) { char m[256]; snprintf(m, sizeof(m), "Wildcard tool matcher in %s.", wilds); hook_ms += 10 * nwild; add_finding(findings, &nf, 128, "INFO", "hooks", m, "Narrow matcher to specific tool names.", 0, 10 * nwild, "REVIEW"); }
-    if (run_cmd_hooks > 1) { char m[256]; snprintf(m, sizeof(m), "%d PreToolUse hooks stack synchronously on run_command.", run_cmd_hooks); add_finding(findings, &nf, 128, "INFO", "hooks", m, "Review overlapping run_command hooks (e.g. agy-tune + rtk).", 0, 4 * (run_cmd_hooks - 1), "REVIEW"); }
+    if (nlife_global) { char m[256]; snprintf(m, sizeof(m), "%d global lifecycle hook(s) in hooks.json run every turn: %s.", nlife_global, life_names); hook_ms += 10 * nlife_global; add_finding(findings, &nf, 128, "INFO", "hooks", m, "Remove optional global hooks, narrow matchers, or early-exit before spawning interpreters.", 0, 10 * nlife_global, "REVIEW"); }
+    if (run_cmd_hooks > 1) { int stack_ms = 4 * (run_cmd_hooks - 1); char m[256]; snprintf(m, sizeof(m), "%d PreToolUse hooks stack synchronously on run_command.", run_cmd_hooks); hook_ms += stack_ms; add_finding(findings, &nf, 128, "INFO", "hooks", m, "Review overlapping run_command hooks (e.g. agy-tune + rtk).", 0, stack_ms, "REVIEW"); }
 
     /* 6. Check state hygiene */
     int zc = 0, lc = 0, tl_cnt = 0, tl_large = 0; long long lbytes = 0, tl_bytes = 0, tl_max = 0;
@@ -2037,11 +2187,11 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
 
     if (aa) {
         printf("{\"metrics\":{\"rules_tokens_est\":%d,\"skills_tokens_est\":%d,\"unique_skills\":%d,\"duplicate_skills\":%d,\"heavy_desc_count\":%d,\"zero_byte_crashes\":%d,\"prompt_anti_patterns\":%d},"
-               "\"floors\":{\"total_prefix_reclaimable_tok\":%d,\"total_prefix_headroom_pct\":%.1f,\"hook_reclaimable_ms\":%d,\"mcp_zombies\":%d,\"at_practical_floor\":%s},"
+               "\"floors\":{\"total_prefix_reclaimable_tok\":%d,\"total_prefix_headroom_pct\":%.1f,\"hook_reclaimable_ms\":%d,\"hook_lifecycle_global\":%d,\"run_command_stack\":%d,\"mcp_zombies\":%d,\"at_practical_floor\":%s},"
                "\"unhobble\":{\"files_scanned\":%d,\"totals\":{\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"bloated_rules\":%d}},"
                "\"top_proposals\":[",
                rtok, stok, nsk, ndup, heavy_cnt, zc, t_boost + t_rit + t_scaf + t_sub + t_bloat,
-               t_rec, t_pct, hook_ms, mcp_zombies, at_floor?"true":"false",
+               t_rec, t_pct, hook_ms, nlife_global, run_cmd_hooks, mcp_zombies, at_floor?"true":"false",
                rscanned, t_boost, t_rit, t_scaf, t_sub, t_bloat);
         int lim = nf < 6 ? nf : 6;
         for (int i = 0; i < lim; i++) {
@@ -2071,9 +2221,9 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
             printf("\",\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"tokens_est\":%d}",
                    flagged[i].boost, flagged[i].rit, flagged[i].scaf, flagged[i].sub, flagged[i].tok);
         }
-        printf("]},\"floors\":{\"total_prefix_tokens\":{\"current\":%d,\"floor\":1900,\"reclaimable\":%d,\"headroom_pct\":%.1f},\"hook_latency_ms\":{\"current\":%d,\"floor\":5,\"reclaimable\":%d},\"mcp_zombies\":{\"current\":%d,\"floor\":0,\"reclaimable\":%d},\"at_practical_floor\":%s},"
+        printf("]},\"floors\":{\"total_prefix_tokens\":{\"current\":%d,\"floor\":1900,\"reclaimable\":%d,\"headroom_pct\":%.1f},\"hook_latency_ms\":{\"current\":%d,\"floor\":5,\"reclaimable\":%d},\"hook_lifecycle_global\":%d,\"run_command_stack\":%d,\"mcp_zombies\":{\"current\":%d,\"floor\":0,\"reclaimable\":%d},\"at_practical_floor\":%s},"
                "\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"orphaned_sidecars\":[",
-               t_cur, t_rec, t_pct, 5 + hook_ms, hook_ms, mcp_zombies, mcp_zombies, at_floor?"true":"false", zc, lc, lbytes, tl_cnt, tl_bytes, tl_max, tl_large);
+               t_cur, t_rec, t_pct, 5 + hook_ms, hook_ms, nlife_global, run_cmd_hooks, mcp_zombies, mcp_zombies, at_floor?"true":"false", zc, lc, lbytes, tl_cnt, tl_bytes, tl_max, tl_large);
         for (int i = 0; i < norph; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, orphans[i], 96); putchar('"'); }
         fputs("],\"ghost_plugins\":[", stdout);
         for (int i = 0; i < nghost; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, ghosts[i], 64); putchar('"'); }

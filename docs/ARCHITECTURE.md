@@ -16,11 +16,11 @@ On macOS arm64, Antigravity executes command hooks via `/bin/sh -c` (~2.0 ms) pl
 ## 2. Single-Engine Native Core + Thin Fallback
 
 - **Unified Native C99 Engine (`scripts/context_guard.c` -> `bin/agy-tune`, symlinked as `bin/context-guard`)**:
-  - `guard`: single-pass `scan_file_lb` (no double file open on clamp), fixed-size binary dedup ring (`read-cache-<uid>.bin`), `overwrite` 200-line clamp, 32 KB minified guard.
+  - `guard`: single-pass `scan_file_lb` (no double file open on clamp, early exit when the first 200 lines exceed 32 KB), hashed 56-byte dedup ring (`read-cache-<uid>.bin`, 7 KB max), session-scoped dedup with partial-overlap trimming (cleared on compaction), `overwrite` 200-line clamp, 32 KB minified guard.
   - `cmd-guard`: deterministic `run_command` guardrail (`deny` for catastrophic `rm -rf` and secret printing; `force_ask` for force push, push to main/master, `git reset --hard`/`clean -f`, docker prune, destructive SQL).
   - `session-start`: emits strict `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (<=800 B, direct `.git/HEAD` read).
-  - `post-compact` & `stop-compact`: prefer stdin `transcriptPath` (CLI / Antigravity 2.0 / IDE compatible); `post-compact` caches `<step> <fsize>` to skip 64 KB scans on normal turns.
-  - `doctor` / `audit` / `status` / `pause` / `resume` / `ledger` / `check`: native C99 diagnostics including unhobble prompt audit, ghost plugin detection, overlapping `PreToolUse` matcher detection, incremental binary-cached transcript audit, and 1-shot `check`.
+  - `post-compact` & `stop-compact`: prefer stdin `transcriptPath` (CLI / Antigravity 2.0 / IDE compatible); `post-compact` caches `<step> <fsize>` to skip 64 KB scans on normal turns and clears the dedup cache after compaction; `compact --enable` writes an `auto-compact.enabled` sentinel so the Stop hook works without process environment variables.
+  - `doctor` / `audit` / `status` / `pause` / `resume` / `ledger` / `check`: native C99 diagnostics including unhobble prompt audit, ghost plugin detection, full hook-budget accounting (global lifecycle hooks, wildcard matchers, stacked `run_command` hooks), incremental transcript-full audit (`transcript_full.jsonl` with fallback), per-event saved-byte accounting (clamp/deny/dedup), and 1-shot `check`.
 - **Minimal Python Layer**:
   - `scripts/fallback.py` (~130L): fail-open fallback only when no C compiler is available.
   - `scripts/auto_compact.py` (~218L): opt-in ACP background compaction worker + `--enable`/`--disable` hook toggle.

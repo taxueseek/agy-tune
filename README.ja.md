@@ -51,7 +51,7 @@ npx -y agy-tune doctor --workspace "$PWD" --clean-safe
 
 # 3. オプトイン ACP 自動圧縮の有効化・無効化
 npx -y agy-tune compact --dry-run
-npx -y agy-tune compact --enable   # または --disable
+npx -y agy-tune compact --enable   # センチネル + Stop Hook を有効化（環境変数不要）；--disable で解除
 ```
 
 ## ライセンス

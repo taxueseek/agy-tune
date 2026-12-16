@@ -33,7 +33,7 @@ flowchart LR
 
 1. **Anti-Bloat Rules (`rules/AGENTS.md`)**: Locate exact lines first (`rg -n` on CLI; allowlisted `grep -rn` / `git ls-files` on Desktop), read 150–200 line slices, batch commands, and reply conclusion-first.
 2. **Unified Native C99 Engine (`bin/agy-tune`, symlinked as `bin/context-guard`)**:
-   - `guard` (`read_file`): 250-line / 32 KB cap, single-pass scan, default `overwrite` 200-line auto-clamp, binary `flock` 60 s dedup cache, `<0.05 ms` `paused` sentinel.
+   - `guard` (`read_file`): 250-line / 32 KB cap, single-pass scan, default `overwrite` 200-line auto-clamp, hashed session-scoped dedup cache (partial-overlap trimming, cleared on compaction), `<0.05 ms` `paused` sentinel.
    - `cmd-guard` (`run_command`): `deny` catastrophic `rm -rf` & secret printing (`.env`, SSH private keys, OAuth creds); `force_ask` force-push, push to `main`/`master`, `git reset --hard`/`clean -f`, `docker prune`, destructive SQL.
    - `session-start` & `post-compact`: strict `injectSteps` contract, `transcriptPath`-aware across CLI / Antigravity 2.0 / IDE.
 3. **1-Shot Diagnostics & Control (`check`, `doctor`, `audit`, `ledger`, `bench`)**: Detect zombie MCPs, static prefix bloat, duplicate skills, unhobble prompt anti-patterns, ghost plugins, stacked hooks, and historical session bloat trends.
@@ -80,7 +80,7 @@ npx -y agy-tune doctor --workspace "$PWD" --clean-safe
 
 # 3. Opt-in ACP auto-compact (disabled by default for 0ms Stop overhead)
 npx -y agy-tune compact --dry-run
-npx -y agy-tune compact --enable   # or --disable
+npx -y agy-tune compact --enable   # writes sentinel + enables Stop hook (no env var needed); --disable removes both
 
 # 4. Interleaved A/B benchmark & experiment ledger
 npx -y agy-tune bench guard --samples 20
@@ -95,10 +95,10 @@ npx -y agy-tune ledger show
 | :--- | :--- | :--- |
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | Maximum allowed lines / slice span per `read_file` call |
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | Maximum allowed bytes per `read_file` call (guards minified files) |
-| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | Same-session unchanged-file duplicate-read window in seconds (`0` to disable) |
+| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` keeps dedup for the whole session until compaction; `0` disables; positive values set a seconds window |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp` (default, native `overwrite` to 200 lines) or `deny` (hard block) |
 | `AGY_CMD_GUARD_DISABLE` | `0` | Set `1` to bypass `run_command` safety guard |
-| `AGY_AUTO_COMPACT` | `0` | Set `1` (plus `compact --enable`) to activate opt-in ACP auto-compact |
+| `AGY_AUTO_COMPACT` | `0` | Optional legacy override; `compact --enable` writes the sentinel and activates opt-in ACP auto-compact without env vars |
 | `AGY_POST_COMPACT_DISABLE` | `0` | Set `1` to disable one-shot post-compact workspace restore |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | Override directory for `paused`, binary dedup cache, `events.jsonl`, and `tuning-ledger.jsonl` |
 | `AGY_HOME` | `~/.gemini` | Override Antigravity config root for `doctor` and `audit` |

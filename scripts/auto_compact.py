@@ -146,6 +146,11 @@ def run_acp_compact(cid: str, cwd: str, gemini_dir: Path, app_data_dir: str) -> 
                 try: proc.kill()
                 except Exception: pass
 
+def compact_sentinel() -> Path:
+    sdir = _state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    return sdir / "auto-compact.enabled"
+
 def toggle_stop_hook(enable: bool) -> int:
     hp = PLUGIN_ROOT / "hooks.json"
     data = json.loads(hp.read_text(encoding="utf-8"))
@@ -155,7 +160,12 @@ def toggle_stop_hook(enable: bool) -> int:
     })
     grp["enabled"] = enable
     hp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"agy-tune compact: Stop hook {'enabled' if enable else 'disabled'} in {hp}")
+    sent = compact_sentinel()
+    if enable:
+        sent.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    else:
+        sent.unlink(missing_ok=True)
+    print(f"agy-tune compact: Stop hook {'enabled' if enable else 'disabled'} in {hp}; sentinel {'written' if enable else 'removed'} at {sent}")
     return 0
 
 def main(argv: list[str] | None = None) -> int:

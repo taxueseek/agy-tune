@@ -1,6 +1,6 @@
 """End-to-end tests for agy-tune v1.4: native C99 engine, fallback.py parity, hooks.json contracts, doctor, audit, ledger, check, auto_compact."""
 from __future__ import annotations
-import json, os, sqlite3, subprocess, sys, tempfile, time, unittest
+import json, os, shutil, sqlite3, struct, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -10,7 +10,7 @@ FALLBACK = SCRIPTS / "fallback.py"
 
 def call_json(cmd: list[str], payload: str = "", env_extra: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
-    for k in ("AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC", "AGY_CMD_GUARD_DISABLE", "AGY_SSD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_POST_COMPACT_DISABLE"):
+    for k in ("AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC", "AGY_CMD_GUARD_DISABLE", "AGY_SSD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_AUTO_COMPACT_DISABLE", "AGY_POST_COMPACT_DISABLE", "AGY_COMPACT_IMMEDIATE_TOKENS", "AGY_COMPACT_DELAY_SEC"):
         env.pop(k, None)
     if env_extra: env.update(env_extra)
     p = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
@@ -55,6 +55,36 @@ class GuardAndHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as sdir:
             p = json.dumps({"conversationId": "s1", "toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 1, "EndLine": 50}}})
             self.assertEqual(call_json([str(BIN), "guard"], p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})["decision"], "allow")
+            r2 = call_json([str(BIN), "guard"], p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})
+            self.assertEqual(r2["decision"], "deny"); self.assertIn("duplicate read", r2["reason"])
+
+    def test_dedup_v2_session_scope_partial_overlap_and_cache_size(self) -> None:
+        with tempfile.TemporaryDirectory() as sdir:
+            env = {"AGY_CONTEXT_GUARD_DATA_DIR": sdir}
+            def call(sess: str, args: dict, extra: dict | None = None) -> dict:
+                payload = json.dumps({"conversationId": sess, "toolCall": {"name": "read_file", "args": args}})
+                return call_json([str(BIN), "guard"], payload, {**env, **(extra or {})})
+            r1 = call("v2a", {"Path": str(self.large), "StartLine": 1, "EndLine": 200})
+            self.assertEqual(r1["decision"], "allow")
+            r2 = call("v2a", {"Path": str(self.large), "StartLine": 101, "EndLine": 300})
+            self.assertEqual(r2["decision"], "allow")
+            self.assertEqual(r2["overwrite"], {"StartLine": 201, "EndLine": 300})
+            r3 = call("v2a", {"Path": str(self.large), "StartLine": 1, "EndLine": 200})
+            self.assertEqual(r3["decision"], "deny"); self.assertIn("duplicate read", r3["reason"])
+            self.assertEqual(call("v2b", {"Path": str(self.large), "StartLine": 1, "EndLine": 200})["decision"], "allow")
+            cf = next(Path(sdir).glob("read-cache-*.bin"))
+            self.assertLess(cf.stat().st_size, 8192, "hashed cache entries should stay far below old 74KB")
+            data = bytearray(cf.read_bytes())
+            struct.pack_into("<q", data, 8 + 16, int(time.time()) - 3600)  # age entry 0 beyond old 60s window
+            cf.write_bytes(data)
+            r4 = call("v2a", {"Path": str(self.large), "StartLine": 1, "EndLine": 200})
+            self.assertEqual(r4["decision"], "deny"); self.assertIn("duplicate read", r4["reason"])
+            r5 = call("v2a", {"Path": str(self.large), "StartLine": 1, "EndLine": 200}, {"AGY_CONTEXT_GUARD_DEDUP_SEC": "0"})
+            self.assertEqual(r5["decision"], "allow")
+        with tempfile.TemporaryDirectory() as sdir:
+            p = json.dumps({"conversationId": "clamp-c", "toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}})
+            r1 = call_json([str(BIN), "guard"], p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})
+            self.assertEqual(r1["decision"], "allow"); self.assertIn("overwrite", r1)
             r2 = call_json([str(BIN), "guard"], p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir})
             self.assertEqual(r2["decision"], "deny"); self.assertIn("duplicate read", r2["reason"])
 
@@ -131,6 +161,34 @@ class GuardAndHookTests(unittest.TestCase):
             out2 = call_json([str(BIN), "post-compact"], pc_p, {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)})
             self.assertEqual(out2, {})
 
+    def test_stop_compact_sentinel_and_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); sdir = root / "state"; sdir.mkdir(); gh = root / "gh"; (gh / "antigravity-cli").mkdir(parents=True)
+            tp = root / "t.jsonl"
+            tp.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 50000, "cache_read_tokens": 180000, "created_at": "2026-12-16T10:00:00Z"}) + "\n")
+            payload = json.dumps({"conversationId": "sentinel-cid", "transcriptPath": str(tp), "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"})
+            env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir), "AGY_HOME": str(gh), "AGY_COMPACT_IMMEDIATE_TOKENS": "1", "AGY_COMPACT_DELAY_SEC": "0"}
+            self.assertEqual(call_json([str(BIN), "stop-compact"], payload, env), {})
+            ev = Path(sdir) / "events.jsonl"
+            self.assertFalse(ev.exists() and "compact_trigger" in ev.read_text())
+            (sdir / "auto-compact.enabled").write_text("1\n")
+            self.assertEqual(call_json([str(BIN), "stop-compact"], payload, env), {})
+            self.assertIn("compact_trigger", ev.read_text())
+            st = call_json([str(BIN), "status", "--json"], env_extra={"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)})
+            self.assertTrue(st["config"]["auto_compact"])
+            # toggle_stop_hook writes/removes sentinel without needing an env var in Antigravity
+            plug = root / "plug"; (plug / "scripts").mkdir(parents=True)
+            shutil.copy2(SCRIPTS / "auto_compact.py", plug / "scripts" / "auto_compact.py")
+            hooks = {"agy-tune-auto-compact": {"enabled": False, "Stop": [{"type": "command", "command": "printf {}"}]}}
+            (plug / "hooks.json").write_text(json.dumps(hooks))
+            tenv = {**os.environ, "AGY_CONTEXT_GUARD_DATA_DIR": str(root / "togglestate")}
+            subprocess.run([sys.executable, str(plug / "scripts" / "auto_compact.py"), "--enable"], capture_output=True, text=True, check=True, env=tenv)
+            self.assertTrue((root / "togglestate" / "auto-compact.enabled").exists())
+            self.assertTrue(json.loads((plug / "hooks.json").read_text())["agy-tune-auto-compact"]["enabled"])
+            subprocess.run([sys.executable, str(plug / "scripts" / "auto_compact.py"), "--disable"], capture_output=True, text=True, check=True, env=tenv)
+            self.assertFalse((root / "togglestate" / "auto-compact.enabled").exists())
+            self.assertFalse(json.loads((plug / "hooks.json").read_text())["agy-tune-auto-compact"]["enabled"])
+
 class NativeDiagnosticsTests(unittest.TestCase):
     def test_doctor_audit_ledger_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -143,7 +201,7 @@ class NativeDiagnosticsTests(unittest.TestCase):
             (ws / "AGENTS.md").write_text("MUST IMPORTANT CRITICAL MANDATORY ALWAYS NEVER double-check your work\n```\nMUST ignored in fence\n```\n")
             (ghome / "config/config.json").write_text(json.dumps({"plugins": {"off-plug": {"enabled": False}, "ghost-plug": {"enabled": False}}, "sidecars": {"off-plug/zombie": {}}}))
             (ghome / "config/mcp_config.json").write_text(json.dumps({"mcpServers": {"idle": {"command": "python3", "disabled": True}}}))
-            (ghome / "config/hooks.json").write_text('{"x":{"PreToolUse":[{"matcher":"*","hooks":[{"command":"if false; then true; else printf \'{\\"decision\\":\\"ask\\"}\'; fi"}]}],"PostToolUse":[{"matcher":"*","hooks":[{"command":"printf \'{}\'"}]}]}}')
+            (ghome / "config/hooks.json").write_text(json.dumps({"x":{"PreInvocation":[{"type":"command","command":"printf '{}'"}],"PostInvocation":[{"type":"command","command":"printf '{}'"}],"Stop":[{"type":"command","command":"printf '{}'"}],"PreToolUse":[{"matcher":"*","hooks":[{"command":"if false; then true; else printf '{\\\"decision\\\":\\\"ask\\\"}'; fi"}]}],"PostToolUse":[{"matcher":"*","hooks":[{"command":"printf '{}'"}]}]}}))
             sm = "---\nname: demo\ndescription: demo skill\n---\nbody\n"
             (ghome / "skills/demo/SKILL.md").write_text(sm); (ghome / "config/skills/demo/SKILL.md").write_text(sm)
             for i in range(6): (ghome / "antigravity-cli/crashes" / f"c_{i}.log").write_bytes(b"")
@@ -159,6 +217,9 @@ class NativeDiagnosticsTests(unittest.TestCase):
             cats = {f["category"] for f in doc["findings"]}
             self.assertTrue({"mcp", "skills", "hooks", "state", "prompt"}.issubset(cats))
             self.assertEqual(doc["prefix"]["unique_skills"], 1)
+            self.assertEqual(doc["floors"]["hook_lifecycle_global"], 3)
+            self.assertEqual(doc["floors"]["hook_latency_ms"]["reclaimable"], 50)
+            self.assertTrue(any("lifecycle" in f["message"] for f in doc["findings"] if f["category"] == "hooks"))
             self.assertEqual(doc["state"]["orphaned_sidecars"], ["off-plug/zombie"])
             self.assertEqual(doc["state"]["ghost_plugins"], ["ghost-plug"])
             self.assertEqual(doc["unhobble"]["totals"]["boosters"], 6)
@@ -175,6 +236,31 @@ class NativeDiagnosticsTests(unittest.TestCase):
             self.assertEqual(chk["audit"]["coding_sessions"], 1)
             self.assertEqual(chk["audit"]["first_edit_ctx_median"], 80000)
             self.assertEqual(chk["ledger"]["summary"]["kept"], 1)
+
+    def test_audit_full_transcript_and_real_event_savings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gh = root / ".gemini"; sd = root / "state"; sd.mkdir(parents=True)
+            ld = gh / "antigravity-cli/brain/conv1/.system_generated/logs"; ld.mkdir(parents=True)
+            rows = [
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-10T10:00:00Z", "input_tokens": 100, "cache_read_tokens": 900,
+                 "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/x"}}]},
+                {"type": "GENERIC", "created_at": "2026-12-10T10:00:01Z", "content": "R" * 10000},
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-10T10:00:05Z", "input_tokens": 200, "cache_read_tokens": 900,
+                 "tool_calls": [{"name": "edit_file", "args": {"Path": "/tmp/x"}}]},
+                {"type": "GENERIC", "created_at": "2026-12-10T10:00:06Z", "content": "E" * 100},
+            ]
+            full = json.loads(json.dumps(rows)); full[1]["content"] = "R" * 12000
+            (ld / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+            (ld / "transcript_full.jsonl").write_text("\n".join(json.dumps(x) for x in full) + "\n")
+            now = int(time.time())
+            with (sd / "events.jsonl").open("w") as f:
+                for act, b in (("clamp", 1200), ("deny", 400), ("dedup", 1600)):
+                    f.write(json.dumps({"ts": now, "action": act, "file": "x", "start": 1, "end": 10, "reason": "r", "bytes": b, "lines": 10}) + "\n")
+            env = {"AGY_HOME": str(gh), "AGY_AGENTS_HOME": str(root / ".agents"), "AGY_CONTEXT_GUARD_DATA_DIR": str(sd)}
+            a = call_json([str(BIN), "audit", "--since", "2026-12-01", "--json"], env_extra=env)
+            self.assertGreaterEqual(a["tool_output_share_pct"]["read_file"], 99.0)
+            self.assertEqual(a["guard_events"], {"clamp": 1, "deny": 1, "dedup": 1, "saved_bytes": 3200, "saved_lines": 30, "saved_tokens_est": 800, "legacy": 0})
+            self.assertEqual(a["est_guard_saved_tokens"], 800)
 
     def test_auto_compact_dry_run_and_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as td:

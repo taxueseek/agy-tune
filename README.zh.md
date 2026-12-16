@@ -14,7 +14,7 @@
 - **脚本层瘦身 65%**：删除 7 个重复的 Python 与 Shell 镜像脚本（`context_guard.py`、`cmd_guard.py`、`session_start.py`、`audit_context_bloat.py`、`control.py`、`doctor.py`、`run-guard.sh`），收敛为单个 130 行 `scripts/fallback.py` 兜底 + 零 fork 入口 `skills/agy-tune/scripts/run.sh`。
 - **修复 `SessionStart` 协议契约**：严格输出 Antigravity `protojson` 要求的 `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`，彻底解决旧版 `{"systemMessage":...}` 100% 静默反序列化失败的问题，冷会话首轮省去 `ls` 与 `git status` 探测。
 - **零空转 Hook 治理**：将 `hooks.json` 的 5 个分散对象合并为 1 个活跃 `agy-tune` 组；默认关闭 `Stop` 自动压缩 Hook（未启用时 **0 ms/轮**，需用时执行 `compact --enable`）；`post-compact` 优先读取 stdin 的 `transcriptPath`（全面兼容 CLI、Antigravity 2.0 与 IDE），并用 `stat` 文件大小短路跳过每轮 64 KB 日志扫描。
-- **热路径微优化**：`read_file` 改单趟 `scan_file_lb` 扫描（clamp 时不再二次读盘）、定长二进制环形去重缓存 `read-cache-<uid>.bin`；`doctor` 新增幽灵插件与 `run_command` 多 Hook 叠加检测。
+- **热路径微优化**：`read_file` 改单趟 `scan_file_lb` 扫描（clamp 时不再二次读盘）、哈希压缩的会话级去重缓存 `read-cache-<uid>.bin`（部分重叠自动裁剪，压缩后清空）；`doctor` 新增幽灵插件与 `run_command` 多 Hook 叠加检测。
 
 ---
 
@@ -58,7 +58,7 @@ npx -y agy-tune doctor --workspace "$PWD" --clean-safe
 
 # 3. 按需开启或关闭 ACP 自动压缩（默认关闭以保持 0 ms Stop 开销）
 npx -y agy-tune compact --dry-run
-npx -y agy-tune compact --enable   # 或 --disable
+npx -y agy-tune compact --enable   # 写哨兵并启用 Stop Hook（无需环境变量）；--disable 同时撤销
 
 # 4. 交错 A/B 基准测试与调优账本
 npx -y agy-tune bench guard --samples 20
@@ -73,10 +73,10 @@ npx -y agy-tune ledger show
 | :--- | :--- | :--- |
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数或切片跨度 |
 | `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（拦截压缩单行大文件） |
-| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `60` | 同会话未变更文件的重复读去重窗口秒数（`0` 关闭） |
+| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` 为会话级去重直到压缩；`0` 关闭；正数为秒级时间窗 |
 | `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为 200 行）或 `deny`（硬拦截） |
 | `AGY_CMD_GUARD_DISABLE` | `0` | 设为 `1` 跳过 `run_command` 安全守卫 |
-| `AGY_AUTO_COMPACT` | `0` | 设为 `1`（配合 `compact --enable`）启用原生 ACP 自动压缩 |
+| `AGY_AUTO_COMPACT` | `0` | 兼容用环境变量；`compact --enable` 写哨兵文件并启用原生 ACP 自动压缩，无需环境变量 |
 | `AGY_POST_COMPACT_DISABLE` | `0` | 设为 `1` 关闭压缩后一次性工作区锚点恢复 |
 | `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused`、二进制去重缓存、`events.jsonl` 与 `tuning-ledger.jsonl` 目录 |
 | `AGY_HOME` | `~/.gemini` | 覆盖 `doctor` 与 `audit` 扫描的 Antigravity 配置根目录 |
