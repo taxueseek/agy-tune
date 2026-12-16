@@ -354,5 +354,97 @@ class NativeDiagnosticsTests(unittest.TestCase):
         self.assertIn("agy-tune", hooks)
         self.assertFalse(hooks["agy-tune-auto-compact"]["enabled"])
 
+    def test_p0_session_start_skips_media_and_full_scans_large_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "proj"
+            ws.mkdir()
+            for i in range(75):
+                (ws / f"PixPin_2026-09-{i:02d}.png").write_bytes(b"\x89PNG\r\n")
+            (ws / "src").mkdir()
+            (ws / "src" / "app.c").write_text("int main(){}\n")
+            (ws / "docs").mkdir()
+            (ws / "README.md").write_text("# proj\n")
+            out = call_json([str(BIN), "session-start"], payload=json.dumps({"workspacePaths": [str(ws)]}))
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("src/", msg)
+            self.assertIn("docs/", msg)
+            self.assertIn("README.md", msg)
+            self.assertNotIn(".png", msg)
+
+    def test_p0_post_compact_session_scoped_dedup_and_single_state_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "state"
+            sdir.mkdir()
+            f = root / "sample.py"
+            f.write_text("".join(f"line {i}\n" for i in range(1, 41)))
+            env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+
+            # Populate dedup cache for two concurrent sessions A and B
+            for cid in ("sess-A", "sess-B"):
+                r = call_json(
+                    [str(BIN), "guard"],
+                    payload=json.dumps({"conversationId": cid, "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 40}}}),
+                    env_extra=env,
+                )
+                self.assertEqual(r["decision"], "allow")
+
+            # Compact only sess-A via post-compact
+            tp = root / "transcript.jsonl"
+            tp.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": str(f)}}]}) + "\n"
+                + json.dumps({"type": "CHECKPOINT", "step_index": 42}) + "\n"
+            )
+            pc = call_json(
+                [str(BIN), "post-compact"],
+                payload=json.dumps({"conversationId": "sess-A", "invocationNum": 0, "transcriptPath": str(tp), "workspacePaths": [str(root)]}),
+                env_extra=env,
+            )
+            self.assertIn("injectSteps", pc)
+            self.assertTrue((sdir / "restore-state.bin").exists())
+            self.assertEqual(list(sdir.glob("restore-*.step")), [])
+
+            # sess-A cache was cleared -> re-read allowed; sess-B cache preserved -> dedup denied
+            r_a = call_json(
+                [str(BIN), "guard"],
+                payload=json.dumps({"conversationId": "sess-A", "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 40}}}),
+                env_extra=env,
+            )
+            r_b = call_json(
+                [str(BIN), "guard"],
+                payload=json.dumps({"conversationId": "sess-B", "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 40}}}),
+                env_extra=env,
+            )
+            self.assertEqual(r_a["decision"], "allow")
+            self.assertEqual(r_b["decision"], "deny")
+            self.assertIn("duplicate read", r_b["reason"])
+
+    def test_p0_long_ctx_image_read_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "state"
+            img = root / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n" + b"0" * 512)
+            env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+
+            tp_small = root / "small.jsonl"
+            tp_small.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 10000}) + "\n")
+            ok = call_json(
+                [str(BIN), "guard"],
+                payload=json.dumps({"conversationId": "c1", "transcriptPath": str(tp_small), "toolCall": {"name": "read_file", "args": {"Path": str(img)}}}),
+                env_extra=env,
+            )
+            self.assertEqual(ok["decision"], "allow")
+
+            tp_big = root / "big.jsonl"
+            tp_big.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 35000, "cache_read_tokens": 95000}) + "\n")
+            blocked = call_json(
+                [str(BIN), "guard"],
+                payload=json.dumps({"conversationId": "c2", "transcriptPath": str(tp_big), "toolCall": {"name": "read_file", "args": {"Path": str(img)}}}),
+                env_extra=env,
+            )
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("subagent", blocked["reason"].lower())
+
 if __name__ == "__main__":
     unittest.main()

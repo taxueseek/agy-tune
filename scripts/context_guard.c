@@ -19,11 +19,14 @@
 #define DEF_CLAMP_LINES 200
 #define DEF_MAX_BYTES 32768
 #define DEF_DEDUP_SEC -1
+#define DEF_IMG_CTX_TOKENS 120000
 #define EVENT_ROTATE_BYTES 262144
 #define MAX_CACHE_ENTRIES 128
+#define MAX_RESTORE_ENTRIES 64
 #define SNAP_MAX_BYTES 800
 #define AUDIT_CACHE_MAGIC 0x41475932u
 #define DEDUP_BIN_MAGIC 0x41474433u
+#define RESTORE_BIN_MAGIC 0x41475231u
 
 static const char *const BIN_EXTS[] = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL};
 static const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
@@ -228,8 +231,28 @@ static bool dedup_cache_path(char *cp, size_t cap) {
     return true;
 }
 
-static void clear_dedup_cache(void) {
-    char cp[4160]; if (dedup_cache_path(cp, sizeof(cp))) unlink(cp);
+static void clear_dedup_cache_for_session(const char *sess) {
+    char cp[4160]; if (!dedup_cache_path(cp, sizeof(cp))) return;
+    if (!sess || !*sess) { unlink(cp); return; }
+    int fd = open(cp, O_RDWR); if (fd < 0) return;
+    flock(fd, LOCK_EX);
+    DedupFile df; memset(&df, 0, sizeof(df));
+    ssize_t rd = pread(fd, &df, sizeof(df), 0);
+    if (rd >= (ssize_t)(2 * sizeof(uint32_t)) && df.magic == DEDUP_BIN_MAGIC) {
+        uint64_t sh = hash64(sess);
+        int raw_n = (int)(df.count < MAX_CACHE_ENTRIES ? df.count : MAX_CACHE_ENTRIES), n = 0;
+        for (int i = 0; i < raw_n; i++) {
+            if (df.ents[i].sess != sh) {
+                if (n != i) df.ents[n] = df.ents[i];
+                n++;
+            }
+        }
+        df.count = (uint32_t)n;
+        size_t wl = 2 * sizeof(uint32_t) + (size_t)n * sizeof(CacheEnt);
+        ssize_t wr = pwrite(fd, &df, wl, 0); (void)wr;
+        if (ftruncate(fd, (off_t)wl) != 0) { /* best-effort shrink */ }
+    }
+    flock(fd, LOCK_UN); close(fd);
 }
 
 static CacheEnt *dedup_find_cover(DedupFile *df, int n, uint64_t sh, uint64_t ph, long long mt, long long sz, long p) {
@@ -323,13 +346,48 @@ static long range_bytes_cap(const char *path, long s, long e, long cap) {
     close(fd); return acc;
 }
 
+static long latest_transcript_ctx_tokens(const char *tp) {
+    if (!tp || !*tp) return 0;
+    FILE *f = fopen(tp, "rb"); if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long fsz = ftell(f);
+    if (fsz <= 0) { fclose(f); return 0; }
+    long off = fsz > 32768 ? fsz - 32768 : 0;
+    fseek(f, off, SEEK_SET);
+    size_t want = (size_t)(fsz - off);
+    char *buf = malloc(want + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, want, f); fclose(f);
+    buf[got] = '\0';
+    long ctx = 0;
+    char *end = buf + got;
+    while (end > buf) {
+        while (end > buf && (end[-1] == '\n' || end[-1] == '\r')) end--;
+        if (end == buf) break;
+        char *start = end;
+        while (start > buf && start[-1] != '\n') start--;
+        if (off > 0 && start == buf) break;
+        char saved = *end; *end = '\0';
+        if (strstr(start, "\"PLANNER_RESPONSE\"")) {
+            long it = 0, ct = 0;
+            bool hi = jval_long(jobj_get(start, "input_tokens"), &it);
+            bool hc = jval_long(jobj_get(start, "cache_read_tokens"), &ct);
+            if (hi || hc) { ctx = it + ct; *end = saved; break; }
+        }
+        *end = saved;
+        end = start;
+    }
+    free(buf);
+    return ctx;
+}
+
 static int cmd_guard(void) {
     char sd[4096], pp[4128]; get_state_dir(sd, sizeof(sd), false); join_path(pp, sizeof(pp), sd, "paused");
     if (access(pp, F_OK) == 0) { puts("{\"decision\":\"allow\"}"); return 0; }
     char sbuf[65536]; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
     if (!slen) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
 
-    char tname[64] = "", path[4096] = "", sess[96] = "default";
+    char tname[64] = "", path[4096] = "", sess[96] = "default", tp[4200] = "";
     const char *args = NULL, *tc = jobj_get(raw, "toolCall");
     if (tc && *tc == '{') { jval_str(jobj_get(tc, "name"), tname, sizeof(tname)); args = jobj_get(tc, "args"); }
     else { jval_str(jobj_get(raw, "tool_name"), tname, sizeof(tname)); args = jobj_get(raw, "tool_input"); }
@@ -341,6 +399,8 @@ static int cmd_guard(void) {
         snprintf(sess, sizeof(sess), "%s", (es && *es) ? es : "default");
     }
     for (char *q = sess; *q; q++) if (*q == '\t' || *q == '\n' || *q == '\r') *q = '_';
+    jval_str(jobj_get(raw, "transcriptPath"), tp, sizeof(tp));
+    if (!tp[0]) jval_str(jobj_get(raw, "transcript_path"), tp, sizeof(tp));
     const char *pv = jobj_get(args, "Path"); if (!pv) pv = jobj_get(args, "path");
     if (!jval_str(pv, path, sizeof(path)) || !path[0]) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
 
@@ -354,9 +414,24 @@ static int cmd_guard(void) {
     long ml = env_long("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1);
     long mb = env_long("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1);
     long ds = env_long("AGY_CONTEXT_GUARD_DEDUP_SEC", DEF_DEDUP_SEC, -1);
+    long img_ctx = env_long("AGY_CONTEXT_GUARD_IMG_CTX_TOKENS", DEF_IMG_CTX_TOKENS, 1);
     const char *me = getenv("AGY_CONTEXT_GUARD_MODE"); bool clamp = !(me && !strcasecmp(me, "deny"));
     const char *bn = base_name(path); char msg[1600];
 
+    if (has_ext(path, IMG_EXTS) && !env_truthy("AGY_CONTEXT_GUARD_ALLOW_LONG_IMG")) {
+        if (!tp[0] && strcmp(sess, "default")) {
+            const char *gh = getenv("AGY_HOME"); if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
+            const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
+            if (!app || !*app) app = "antigravity-cli";
+            if (gh && *gh) snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gh, app, sess);
+            else if (hm && *hm) snprintf(tp, sizeof(tp), "%s/.gemini/%s/brain/%s/.system_generated/logs/transcript.jsonl", hm, app, sess);
+        }
+        long cur_ctx = latest_transcript_ctx_tokens(tp);
+        if (cur_ctx >= img_ctx) {
+            snprintf(msg, sizeof(msg), "context-guard: image read of %s blocked in ~%ldk ctx (>=%ldk). Next: delegate image inspection to a subagent returning text only (or set AGY_CONTEXT_GUARD_ALLOW_LONG_IMG=1).", bn, cur_ctx / 1000, img_ctx / 1000);
+            emit_deny("deny", bn, 0, 0, msg, (long)st.st_size, 0); return 0;
+        }
+    }
     if (has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
     if ((hs && s_l <= 0) || (he && e_l <= 0) || (hs && he && s_l > e_l)) {
         snprintf(msg, sizeof(msg), "context-guard: invalid range %ld-%ld for %s. Next: use 1-based StartLine<=EndLine.", s_l, e_l, bn);
@@ -518,33 +593,48 @@ static int cmd_session_start(void) {
 
     DIR *dp = opendir(cwd);
     if (dp) {
-        DirEnt ents[64]; int n = 0, dated = 0; struct dirent *de;
-        while ((de = readdir(dp)) && n < 64) {
-            const char *nm = de->d_name;
-            if (in_list(nm, SKIP_DIRS) || (nm[0]=='.' && strcmp(nm,".agents") && strcmp(nm,".github"))) continue;
-            if (is_dated(nm)) { dated++; continue; }
-            char fp[4120]; join_path(fp, sizeof(fp), cwd, nm); struct stat st;
-            if (lstat(fp, &st) != 0) continue;
-            snprintf(ents[n].name, sizeof(ents[n].name), "%s", nm); ents[n++].is_dir = S_ISDIR(st.st_mode);
-        }
-        closedir(dp); qsort(ents, (size_t)n, sizeof(DirEnt), cmp_de);
-        if (n > 0) {
-            pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ntree: ");
-            for (int i = 0; i < n && i < 18 && pos < SNAP_MAX_BYTES - 48; i++) {
-                if (i) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, ", ");
-                pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s%s", ents[i].name, ents[i].is_dir ? "/" : "");
-                if (ents[i].is_dir) {
-                    char sdp[4120]; join_path(sdp, sizeof(sdp), cwd, ents[i].name); DIR *sub = opendir(sdp);
-                    if (sub) {
-                        char sn[3][64]; int sc = 0; struct dirent *se;
-                        while ((se = readdir(sub)) && sc < 3) if (se->d_name[0]!='.' && !in_list(se->d_name, SKIP_DIRS)) snprintf(sn[sc++], 64, "%s", se->d_name);
-                        closedir(sub);
-                        if (sc) { pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "["); for (int j=0;j<sc;j++) pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "%s%s", j?",":"", sn[j]); pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "]"); }
+        size_t cap = 64, n = 0; int dated = 0, media = 0; struct dirent *de;
+        DirEnt *ents = malloc(cap * sizeof(DirEnt));
+        if (ents) {
+            while ((de = readdir(dp))) {
+                const char *nm = de->d_name;
+                if (in_list(nm, SKIP_DIRS) || (nm[0]=='.' && strcmp(nm,".agents") && strcmp(nm,".github"))) continue;
+                if (is_dated(nm)) { dated++; continue; }
+                char fp[4120]; join_path(fp, sizeof(fp), cwd, nm); struct stat st;
+                if (lstat(fp, &st) != 0) continue;
+                bool is_dir = S_ISDIR(st.st_mode);
+                if (!is_dir && has_ext(nm, BIN_EXTS)) { media++; continue; }
+                if (n >= cap) {
+                    if (cap >= 1024) continue;
+                    cap *= 2;
+                    DirEnt *ne = realloc(ents, cap * sizeof(DirEnt));
+                    if (!ne) break;
+                    ents = ne;
+                }
+                snprintf(ents[n].name, sizeof(ents[n].name), "%s", nm); ents[n++].is_dir = is_dir;
+            }
+            qsort(ents, n, sizeof(DirEnt), cmp_de);
+            if (n > 0) {
+                pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ntree: ");
+                for (size_t i = 0; i < n && i < 18 && pos < SNAP_MAX_BYTES - 48; i++) {
+                    if (i) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, ", ");
+                    pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s%s", ents[i].name, ents[i].is_dir ? "/" : "");
+                    if (ents[i].is_dir) {
+                        char sdp[4120]; join_path(sdp, sizeof(sdp), cwd, ents[i].name); DIR *sub = opendir(sdp);
+                        if (sub) {
+                            char sn[3][64]; int sc = 0; struct dirent *se;
+                            while ((se = readdir(sub)) && sc < 3) if (se->d_name[0]!='.' && !in_list(se->d_name, SKIP_DIRS)) snprintf(sn[sc++], 64, "%s", se->d_name);
+                            closedir(sub);
+                            if (sc) { pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "["); for (int j=0;j<sc;j++) pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "%s%s", j?",":"", sn[j]); pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "]"); }
+                        }
                     }
                 }
+                if (dated && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d dated)", dated);
+                if (media && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d bin)", media);
             }
-            if (dated && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d dated)", dated);
+            free(ents);
         }
+        closedir(dp);
     }
     if (pos > SNAP_MAX_BYTES) { pos = SNAP_MAX_BYTES - 16; while (pos > 0 && ((unsigned char)out[pos] & 0xC0) == 0x80) pos--; strcpy(out + pos, "\n...(truncated)"); }
     fputs("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"", stdout); fprint_jstr(stdout, out, SNAP_MAX_BYTES); puts("\"}}]}");
@@ -1343,15 +1433,6 @@ static int cmd_stop_compact(const char *argv0) {
 }
 
 /* ==== 7. ONE-SHOT PREINVOCATION POST-COMPACT WORKSPACE RESTORE (~1.5ms) ==== */
-static void sanitize_cid(const char *src, char *dst, size_t cap) {
-    size_t j = 0;
-    for (size_t i = 0; src[i] && j + 1 < cap && j < 64; i++) {
-        unsigned char c = (unsigned char)src[i];
-        dst[j++] = (isalnum(c) || c == '_' || c == '.' || c == '-') ? (char)c : '_';
-    }
-    dst[j] = '\0';
-}
-
 static void unquote_inplace(char *s) {
     size_t len = strlen(s);
     while (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
@@ -1359,6 +1440,49 @@ static void unquote_inplace(char *s) {
         len -= 2;
         s[len] = '\0';
     }
+}
+
+typedef struct { uint64_t cid_h; long long step, fsize; } RestoreEnt;
+typedef struct { uint32_t magic, count; RestoreEnt ents[MAX_RESTORE_ENTRIES]; } RestoreFile;
+
+static bool restore_state_get(const char *sd, uint64_t cid_h, long *step_out, long long *sz_out) {
+    char rp[4224]; join_path(rp, sizeof(rp), sd, "restore-state.bin");
+    int fd = open(rp, O_RDONLY); if (fd < 0) return false;
+    flock(fd, LOCK_SH);
+    RestoreFile rf; memset(&rf, 0, sizeof(rf));
+    ssize_t rd = pread(fd, &rf, sizeof(rf), 0);
+    flock(fd, LOCK_UN); close(fd);
+    if (rd < (ssize_t)(2 * sizeof(uint32_t)) || rf.magic != RESTORE_BIN_MAGIC) return false;
+    int n = (int)(rf.count < MAX_RESTORE_ENTRIES ? rf.count : MAX_RESTORE_ENTRIES);
+    for (int i = n - 1; i >= 0; i--) {
+        if (rf.ents[i].cid_h == cid_h) { *step_out = (long)rf.ents[i].step; *sz_out = rf.ents[i].fsize; return true; }
+    }
+    return false;
+}
+
+static void restore_state_put(const char *sd, uint64_t cid_h, long step, long long fsize) {
+    char rp[4224]; join_path(rp, sizeof(rp), sd, "restore-state.bin");
+    int fd = open(rp, O_RDWR | O_CREAT, 0600); if (fd < 0) return;
+    flock(fd, LOCK_EX);
+    RestoreFile rf; memset(&rf, 0, sizeof(rf));
+    ssize_t rd = pread(fd, &rf, sizeof(rf), 0);
+    int n = 0;
+    if (rd >= (ssize_t)(2 * sizeof(uint32_t)) && rf.magic == RESTORE_BIN_MAGIC) {
+        int raw_n = (int)(rf.count < MAX_RESTORE_ENTRIES ? rf.count : MAX_RESTORE_ENTRIES);
+        for (int i = 0; i < raw_n; i++) {
+            if (rf.ents[i].cid_h != cid_h) {
+                if (n != i) rf.ents[n] = rf.ents[i];
+                n++;
+            }
+        }
+    }
+    if (n >= MAX_RESTORE_ENTRIES) { memmove(rf.ents, rf.ents + 1, (MAX_RESTORE_ENTRIES - 1) * sizeof(RestoreEnt)); n = MAX_RESTORE_ENTRIES - 1; }
+    rf.ents[n].cid_h = cid_h; rf.ents[n].step = step; rf.ents[n].fsize = fsize; n++;
+    rf.magic = RESTORE_BIN_MAGIC; rf.count = (uint32_t)n;
+    size_t wl = 2 * sizeof(uint32_t) + (size_t)n * sizeof(RestoreEnt);
+    ssize_t wr = pwrite(fd, &rf, wl, 0); (void)wr;
+    if (ftruncate(fd, (off_t)wl) != 0) { /* best-effort shrink */ }
+    flock(fd, LOCK_UN); close(fd);
 }
 
 static int cmd_post_compact(void) {
@@ -1400,21 +1524,20 @@ static int cmd_post_compact(void) {
     if (stat(tp, &tpst) != 0 || tpst.st_size <= 0) { puts("{}"); return 0; }
     long long fsz_ll = (long long)tpst.st_size;
 
-    char scid[80], sfile[4224];
-    sanitize_cid(cid, scid, sizeof(scid));
-    snprintf(sfile, sizeof(sfile), "%s/restore-%s.step", sd, scid);
+    uint64_t cid_h = hash64(cid);
     long prev_step = 0; long long prev_sz = -1;
-    FILE *sf = fopen(sfile, "r");
-    if (sf) {
-        int nf = fscanf(sf, "%ld %lld", &prev_step, &prev_sz);
-        fclose(sf);
-        if (nf == 2 && prev_sz == fsz_ll) { puts("{}"); return 0; }
+    if (restore_state_get(sd, cid_h, &prev_step, &prev_sz) && prev_sz == fsz_ll) {
+        puts("{}"); return 0;
     }
 
     FILE *f = fopen(tp, "rb");
     if (!f) { puts("{}"); return 0; }
     long fsz = (long)fsz_ll;
     long off = fsz > 65536 ? fsz - 65536 : 0;
+    if (prev_sz > 0 && fsz_ll > prev_sz && (fsz_ll - prev_sz) < 65000) {
+        long inc_off = (long)(prev_sz > 256 ? prev_sz - 256 : 0);
+        if (inc_off > off) off = inc_off;
+    }
     fseek(f, off, SEEK_SET);
     size_t want = (size_t)(fsz - off);
     char *buf = malloc(want + 1);
@@ -1449,10 +1572,10 @@ static int cmd_post_compact(void) {
     if (ckpt_step <= 0 || (prev_step > 0 && prev_step >= ckpt_step)) {
         fclose(f);
         get_state_dir(sd, sizeof(sd), true);
-        sf = fopen(sfile, "w"); if (sf) { fprintf(sf, "%ld %lld\n", prev_step, fsz_ll); fclose(sf); }
+        restore_state_put(sd, cid_h, prev_step, fsz_ll);
         puts("{}"); return 0;
     }
-    clear_dedup_cache(); /* context was compacted: previous read-cache entries no longer exist in-context */
+    clear_dedup_cache_for_session(cid); /* context was compacted: clear only this session's read-cache entries */
 
     /* Scan up to 256 KB before CHECKPOINT for recent existing edited/read files */
     long scan_start = ckpt_byte_end > 262144 ? ckpt_byte_end - 262144 : 0;
@@ -1522,10 +1645,9 @@ static int cmd_post_compact(void) {
     char br[128] = "";
     if (cwd[0]) read_git_branch(cwd, br, sizeof(br));
 
-    /* Persist one-shot step + transcript size marker */
+    /* Persist one-shot step + transcript size marker in ring state file */
     get_state_dir(sd, sizeof(sd), true);
-    sf = fopen(sfile, "w");
-    if (sf) { fprintf(sf, "%ld %lld\n", ckpt_step, fsz_ll); fclose(sf); }
+    restore_state_put(sd, cid_h, ckpt_step, fsz_ll);
 
     if (rcnt == 0 && !br[0]) { puts("{}"); return 0; }
 
@@ -1863,8 +1985,24 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
             for (int i = 30; i < nl; i++) if (unlink(lfs[i].path) == 0) { rm_l++; freed += lfs[i].sz; }
         }
         free(lfs);
-        if (aj || aa) printf("{\"removed_empty_crashes\":%d,\"removed_old_logs\":%d,\"freed_bytes\":%lld}\n", rm_c, rm_l, freed);
-        else printf("AGY Tune Safe Clean: removed %d empty crash logs, %d old CLI logs (freed %.2f MB).\n", rm_c, rm_l, (double)freed / (1024.0 * 1024.0));
+        int rm_st = 0;
+        char sdir[4096]; get_state_dir(sdir, sizeof(sdir), false);
+        dp = sdir[0] ? opendir(sdir) : NULL;
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp))) {
+                const char *nm = de->d_name; size_t l = strlen(nm);
+                bool leg_step = (!strncmp(nm, "restore-", 8) && l > 13 && !strcmp(nm + l - 5, ".step"));
+                bool leg_tsv = (!strncmp(nm, "read-cache-", 11) && l > 15 && !strcmp(nm + l - 4, ".tsv"));
+                if (leg_step || leg_tsv) {
+                    char fp[4224]; join_path(fp, sizeof(fp), sdir, nm); struct stat st;
+                    if (stat(fp, &st) == 0 && S_ISREG(st.st_mode) && unlink(fp) == 0) { rm_st++; freed += (long long)st.st_size; }
+                }
+            }
+            closedir(dp);
+        }
+        if (aj || aa) printf("{\"removed_empty_crashes\":%d,\"removed_old_logs\":%d,\"removed_legacy_state\":%d,\"freed_bytes\":%lld}\n", rm_c, rm_l, rm_st, freed);
+        else printf("AGY Tune Safe Clean: removed %d empty crash logs, %d old CLI logs, %d legacy state files (freed %.2f MB).\n", rm_c, rm_l, rm_st, (double)freed / (1024.0 * 1024.0));
         return 0;
     }
 
@@ -2210,9 +2348,10 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
             printf("\",\"kind\":\"%s\",\"kept\":\"%s\",\"duplicate\":\"%s\",\"tokens\":%d}", dups[i].kind, dups[i].kept, dups[i].dup, dups[i].tok);
         }
         fputs("],\"top_heavy_skills\":[", stdout);
-        for (int i = 0; i < nsk && i < 5; i++) {
+        for (int i = 0; i < nsk && i < 10; i++) {
             printf("%s{\"name\":\"", i?",":""); fprint_jstr(stdout, skills[i].name, 96);
-            printf("\",\"source\":\"%s\",\"tokens\":%d,\"bytes\":%d}", skills[i].src, skills[i].tok, skills[i].bytes);
+            printf("\",\"source\":\"%s\",\"path\":\"", skills[i].src); fprint_jstr(stdout, skills[i].real, 512);
+            printf("\",\"tokens\":%d,\"bytes\":%d}", skills[i].tok, skills[i].bytes);
         }
         printf("]},\"unhobble\":{\"files_scanned\":%d,\"totals\":{\"boosters\":%d,\"verification_rituals\":%d,\"reasoning_scaffolds\":%d,\"mandatory_delegation\":%d,\"bloated_rules\":%d},\"flagged_files\":[",
                rscanned, t_boost, t_rit, t_scaf, t_sub, t_bloat);
