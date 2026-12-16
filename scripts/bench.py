@@ -29,13 +29,16 @@ def evaluate_interleaved(ctl1: float, cand: float, ctl2: float, *, lower_is_bett
     gain = 0.0 if not avg else (((avg - cand) if lower_is_better else (cand - avg)) / avg * 100.0)
     beats = (cand < ctl1 and cand < ctl2) if lower_is_better else (cand > ctl1 and cand > ctl2)
     drift = (abs(ctl2 - ctl1) / avg * 100.0) if avg else 0.0
+    regress = max(0.0, -gain)
     if not gates_ok: verdict, rsn = "reject", f"Gate failed: {'; '.join((gate_failures or ['failed'])[:3])}"
+    elif regress > max_regress_pct: verdict, rsn = "reject", f"Regression {regress:.2f}% > {max_regress_pct:.1f}% threshold"
     elif not beats: verdict, rsn = "reject", f"Candidate ({cand:.2f}) did not beat both controls ({ctl1:.2f}, {ctl2:.2f})"
     elif gain < min_gain_pct: verdict, rsn = "reject", f"Gain {gain:.2f}% < {min_gain_pct:.1f}% threshold"
     elif drift > min_gain_pct and gain <= drift: verdict, rsn = "reject", f"Gain {gain:.2f}% <= control drift {drift:.1f}%"
     else: verdict, rsn = "keep", f"Beats both controls ({ctl1:.2f}, {ctl2:.2f} -> {cand:.2f}, gain {gain:+.2f}%, drift {drift:.1f}%)"
     return {"verdict": verdict, "reason": rsn, "beats_both_controls": beats, "control_avg": round(avg, 3),
-            "control_drift_pct": round(drift, 2), "gain_pct": round(gain, 2), "gates_ok": gates_ok, "gate_failures": list(gate_failures or [])}
+            "control_drift_pct": round(drift, 2), "gain_pct": round(gain, 2), "regress_pct": round(regress, 2),
+            "gates_ok": gates_ok, "gate_failures": list(gate_failures or [])}
 
 def _run_guard_arm(cmd: list[str], env_extra: dict[str, str], samples: int, fixtures: list[tuple[str, bytes, str]]) -> dict:
     lat, fails = [], []

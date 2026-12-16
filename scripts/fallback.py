@@ -1,21 +1,35 @@
 #!/usr/bin/env python3
 """Minimal stdlib Python 3 fallback when native bin/agy-tune is unavailable."""
 from __future__ import annotations
-import json, os, re, sys, tempfile, time
+import json, os, re, shlex, sys, tempfile, time
 from pathlib import Path
 
+DEF_MAX_LINES = 250
+DEF_CLAMP_LINES = 200
+DEF_MAX_BYTES = 9011
 BIN_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"}
 CAT_RM = {"/","/*","~","~/","$HOME","${HOME}","/home","/etc","/usr","/var","/boot","/root","/System","/Applications","/Library"}
 SECRET_CMD_RE = re.compile(r"^(?:cat|head|tail|less|more|nl|bat|sed|awk|strings)\b")
-SECRET_PATH_RE = re.compile(r"(?:^|[\s/\"'=])(\.env(?:\.(?:local|prod|production|staging|dev|development))?(?=[\s\"';|&]|$)|\.modal\.toml|antigravity-oauth-token|oauth_creds\.json|id_(?:ed25519|rsa)(?=[\s\"';|&]|$))", re.I)
+SECRET_PATH_RE = re.compile(
+    r"(?:^|[\s/\"'=])(\.env(?:\.(?:local|prod|production|staging|dev|development))?(?=[\s\"';|&]|$)"
+    r"|\.modal\.toml|antigravity-oauth-token|oauth_creds\.json"
+    r"|\.aws/credentials|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.kube/config"
+    r"|application_default_credentials\.json|\.docker/config\.json"
+    r"|id_(?:ed25519|rsa)(?=[\s\"';|&]|$))", re.I)
 SAFE_ENV_RE = re.compile(r"\.env\.(?:example|sample|template|schema)\b", re.I)
 ASK_RES = [
-    (re.compile(r"\bgit\b[^;&|]*\bpush\b[^;&|]*(?:--force(?:-with-lease)?\b|\s-f\b|\s\+[^\s]+)"), "cmd-guard: git push --force/-f requires confirmation"),
-    (re.compile(r"\bgit\b[^;&|]*\bpush\b[^;&|]*(?:\s|:)(?:main|master)(?=[\s;&|]|$)"), "cmd-guard: direct git push to main/master requires confirmation"),
-    (re.compile(r"\bgit\b[^;&|]*(?:\breset\s+--hard\b|\bclean\s+-[a-zA-Z]*f)"), "cmd-guard: git reset --hard or git clean -f requires confirmation"),
+    (re.compile(r"\bgit\b[^;&|]*\bpush\b", re.I), "cmd-guard: git push requires explicit user confirmation"),
+    (re.compile(r"\bgit\b[^;&|]*\breset\s+--hard\b|\bgit\b[^;&|]*\bclean\s+-[a-zA-Z]*f"), "cmd-guard: git reset --hard or git clean -f requires confirmation"),
     (re.compile(r"\bdocker\b[^;&|]*\b(?:system\s+prune|volume\s+(?:prune|rm))\b"), "cmd-guard: docker prune/volume rm requires confirmation"),
     (re.compile(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", re.I), "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation"),
 ]
+
+def _app_dir(gh: Path) -> str:
+    app = os.environ.get("AGY_APP_DATA_DIR", "").strip()
+    if app: return app
+    if (gh / "antigravity-cli").is_dir(): return "antigravity-cli"
+    if (gh / "antigravity").is_dir(): return "antigravity"
+    return "antigravity-cli"
 
 def state_dir(create: bool = False) -> Path:
     for k in ("AGY_CONTEXT_GUARD_DATA_DIR", "PLUGIN_DATA"):
@@ -24,7 +38,7 @@ def state_dir(create: bool = False) -> Path:
             if create: p.mkdir(parents=True, exist_ok=True)
             return p
     gh = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
-    inst = gh / "antigravity-cli" / "plugin_data" / "agy-tune"
+    inst = gh / _app_dir(gh) / "plugin_data" / "agy-tune"
     p = inst if (inst.is_dir() or inst.parent.is_dir()) else Path(tempfile.gettempdir()) / f"agy-tune-data-{os.getuid()}"
     if create: p.mkdir(parents=True, exist_ok=True)
     return p
@@ -44,6 +58,39 @@ def _eint(k: str, d: int, mn: int = 0) -> int:
     except ValueError:
         return d
 
+def _fit_end(path: str, start: int, max_lines: int, max_bytes: int) -> int:
+    cur, total, end, limit = 1, 0, 0, start + max_lines - 1
+    try:
+        with open(path, "rb") as fh:
+            for ln in fh:
+                if cur < start: cur += 1; continue
+                if cur > limit: break
+                total += len(ln)
+                if total <= max_bytes: end = cur
+                else: break
+                cur += 1
+    except OSError:
+        return 0
+    return end
+
+def _scan_caps(path: str, max_lines: int, max_bytes: int, clamp_lines: int) -> tuple[int, int, int]:
+    lines = total = first = 0
+    last = b""
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(32768):
+                last = chunk[-1:]
+                for b in chunk:
+                    total += 1
+                    if lines < clamp_lines: first += 1
+                    if b == 10: lines += 1
+                if first > max_bytes and (lines == 0 or lines > max_lines): break
+                if lines > max_lines and total > max_bytes and lines >= clamp_lines: break
+        if total > 0 and last != b"\n": lines += 1
+    except OSError:
+        pass
+    return lines, total, first
+
 def cmd_guard() -> int:
     if (state_dir(False) / "paused").exists():
         print('{"decision":"allow"}'); return 0
@@ -54,31 +101,48 @@ def cmd_guard() -> int:
     path = str(args.get("Path") or args.get("path") or "").strip() if isinstance(args, dict) else ""
     if tname != "read_file" or not path or not os.path.isfile(path) or os.path.splitext(path)[1].lower() in BIN_EXTS:
         print('{"decision":"allow"}'); return 0
-    ml, mb = _eint("AGY_CONTEXT_GUARD_MAX_LINES", 250, 1), _eint("AGY_CONTEXT_GUARD_MAX_BYTES", 32768, 1)
+    ml = _eint("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1)
+    mb = _eint("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1)
     clamp = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
-    cl_span = min(200, ml)
+    cl_span = min(DEF_CLAMP_LINES, ml)
     sl, el, bo = args.get("StartLine"), args.get("EndLine"), args.get("ByteOffset")
     if (sl is not None and int(sl) <= 0) or (el is not None and int(el) <= 0) or (sl is not None and el is not None and int(sl) > int(el)):
         print(json.dumps({"decision": "deny", "reason": f"context-guard: invalid range {sl}-{el} for {os.path.basename(path)}."})); return 0
-    if bo is None:
-        if sl is None and el is None:
-            lines = total = cl_b = 0
-            with open(path, "rb") as fh:
-                for ln in fh:
-                    lines += 1; total += len(ln)
-                    if lines <= cl_span: cl_b += len(ln)
-                    if lines > ml and total > mb and lines >= cl_span: break
-            if lines > ml:
-                if clamp and cl_b <= mb:
-                    print(json.dumps({"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": cl_span}})); return 0
-                print(json.dumps({"decision": "deny", "reason": f"context-guard: {os.path.basename(path)} >{ml}L. Next: rg -n then read <=200L slice."})); return 0
-            if total > mb:
-                print(json.dumps({"decision": "deny", "reason": f"context-guard: {os.path.basename(path)} >{mb}B (minified). Next: use rg/jq."})); return 0
-        elif el is not None and (int(el) - (int(sl) if sl else 1) + 1) > ml:
-            s = int(sl) if sl else 1
-            if clamp:
-                print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": s + cl_span - 1}})); return 0
-            print(json.dumps({"decision": "deny", "reason": f"context-guard: span >{ml}L. Next: read <=200L."})); return 0
+    if bo is not None:
+        print('{"decision":"allow"}'); return 0
+    bn = os.path.basename(path)
+    if sl is None and el is None:
+        lines, total, first = _scan_caps(path, ml, mb, cl_span)
+        if lines > ml:
+            fe = _fit_end(path, 1, cl_span, mb) if clamp else 0
+            if fe >= 1:
+                print(json.dumps({"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": fe}})); return 0
+            print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} >{ml}L or >{mb}B. Next: rg -n then read a <={cl_span}L slice within {mb}B."})); return 0
+        if total > mb:
+            print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} is {total}B (>{mb}B, minified). Next: use rg/jq/head -c."})); return 0
+        print('{"decision":"allow"}'); return 0
+    s = int(sl) if sl is not None else 1
+    e = int(el) if el is not None else 10**9
+    if el is not None and (e - s + 1) > ml:
+        fe = _fit_end(path, s, cl_span, mb) if clamp else 0
+        if fe >= s:
+            print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": fe}})); return 0
+        print(json.dumps({"decision": "deny", "reason": f"context-guard: span {s}-{e} >{ml}L or >{mb}B. Next: read <={cl_span}L and <={mb}B."})); return 0
+    if sl is not None and el is None:
+        fe = _fit_end(path, s, cl_span, mb) if clamp else 0
+        if fe >= s:
+            print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": fe}})); return 0
+        print(json.dumps({"decision": "deny", "reason": f"context-guard: open-ended StartLine={s} on {bn}. Next: set EndLine within {cl_span} lines and {mb} bytes."})); return 0
+    if sl is not None and el is not None:
+        try:
+            span = sum(len(ln) for ln in open(path, "rb").readlines()[s - 1:e])
+        except OSError:
+            span = 0
+        if span > mb:
+            fe = _fit_end(path, s, e - s + 1, mb) if clamp else 0
+            if fe >= s:
+                print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": fe}})); return 0
+            print(json.dumps({"decision": "deny", "reason": f"context-guard: slice {s}-{e} of {bn} >{mb}B. Next: narrow range or use rg."})); return 0
     print('{"decision":"allow"}'); return 0
 
 def _has_unquoted_redirect(cmd: str) -> bool:
@@ -99,6 +163,92 @@ def _has_unquoted_redirect(cmd: str) -> bool:
         i += 1
     return False
 
+def _under_root(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return path == root or path.startswith(root + "/") if root != "/" else path.startswith("/")
+
+def _safe_rm_roots(cwd: str) -> list[str]:
+    roots = ["/tmp", "/private/tmp", os.environ.get("TMPDIR", "").rstrip("/"), str(Path.home() / "tmp"), str(Path.home() / "scratch"), cwd.rstrip("/")]
+    extra = os.environ.get("AGY_SAFE_RM_ROOTS", "")
+    if extra: roots.extend(p.rstrip("/") for p in extra.split(":") if p)
+    return [os.path.realpath(r) if os.path.exists(r) else r for r in roots if r]
+
+def _extract_subs(seg: str) -> list[str]:
+    out = re.findall(r"\$\(([^()]*)\)", seg) + re.findall(r"`([^`]*)`", seg)
+    return [s for s in out if s.strip()]
+
+def _strip_wrappers(tokens: list[str]) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        w = os.path.basename(tokens[i])
+        if w in ("sudo", "doas"):
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                takes = len(tokens[i]) == 2 and tokens[i][1] in "ugpCDhrtT"
+                i += 2 if takes else 1
+        elif w == "env":
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]): i += 1
+        elif w in ("command", "builtin", "nohup", "time", "exec"):
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"): i += 1
+        else:
+            break
+    return tokens[i:]
+
+def _check_command(cmd: str, cwd: str, depth: int = 0) -> tuple[str, str] | None:
+    if depth > 3:
+        return "force_ask", "cmd-guard: nested shell command exceeds inspection depth"
+    for seg in (s.strip() for s in re.split(r"[;&|\n]+", cmd) if s.strip()):
+        if depth < 3:
+            for sub in _extract_subs(seg):
+                hit = _check_command(sub, cwd, depth + 1)
+                if hit: return hit
+        try: tokens = _strip_wrappers(shlex.split(seg))
+        except ValueError: tokens = _strip_wrappers(seg.split())
+        if not tokens: continue
+        b0 = os.path.basename(tokens[0])
+        if b0 in ("sh", "bash", "zsh", "dash", "ksh") and "-c" in tokens:
+            i = tokens.index("-c")
+            if i + 1 < len(tokens):
+                hit = _check_command(tokens[i + 1], cwd, depth + 1)
+                if hit: return hit
+        if b0 == "rm":
+            recursive = any(t.startswith("--recursive") or (t.startswith("-") and not t.startswith("--") and ("r" in t or "R" in t)) for t in tokens[1:])
+            if recursive:
+                targets = [t for t in tokens[1:] if not t.startswith("-")]
+                hm = str(Path.home())
+                cwd_rp = os.path.realpath(cwd) if os.path.exists(cwd) else cwd.rstrip("/")
+                for rt in targets:
+                    norm = rt.rstrip("/") or "/"
+                    if norm in (".", ".."):
+                        return "force_ask", f"cmd-guard: recursive rm on workspace/parent path ({rt}) requires confirmation"
+                    if rt in CAT_RM or norm in CAT_RM or norm == hm:
+                        return "deny", f"cmd-guard: blocked recursive rm on critical path ({rt})"
+                    if rt.startswith(("/", "~", "$")):
+                        if rt.startswith("$"):
+                            return "force_ask", f"cmd-guard: recursive rm outside workspace/tmp ({rt}) requires confirmation"
+                        ex = os.path.expanduser(rt).rstrip("/") or "/"
+                        chk = os.path.realpath(ex) if os.path.exists(ex) else ex
+                        if chk in (cwd.rstrip("/"), cwd_rp):
+                            return "force_ask", f"cmd-guard: recursive rm on workspace root ({rt}) requires confirmation"
+                        if not any(_under_root(chk, r) for r in _safe_rm_roots(cwd)):
+                            return "force_ask", f"cmd-guard: recursive rm outside workspace/tmp ({rt}) requires confirmation"
+                    elif ".." in Path(rt).parts:
+                        return "force_ask", f"cmd-guard: recursive rm with parent traversal ({rt}) requires confirmation"
+        if SECRET_CMD_RE.search(seg) and SECRET_PATH_RE.search(seg) and not SAFE_ENV_RE.search(seg):
+            return "deny", "cmd-guard: blocked printing secret or .env file to stdout"
+        if b0 == "git":
+            sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+            if sub == "push":
+                return "force_ask", "cmd-guard: git push requires explicit user confirmation"
+            if sub == "tag" and not (len(tokens) == 2 or any(t in ("-l", "--list") for t in tokens)):
+                return "force_ask", "cmd-guard: git tag creation requires explicit user confirmation"
+        for rx, rsn in ASK_RES:
+            if rx.search(seg):
+                return "force_ask", rsn
+    return None
+
 def cmd_shell_guard() -> int:
     if os.environ.get("AGY_CMD_GUARD_DISABLE", "").lower() in {"1","true","yes","on"} or (state_dir(False) / "paused").exists():
         print('{"decision":"allow"}'); return 0
@@ -107,15 +257,14 @@ def cmd_shell_guard() -> int:
     args = tc.get("args") or {}
     cmd = str(args.get("CommandLine") or args.get("command") or "") if tc.get("name") == "run_command" else ""
     if not cmd: print('{"decision":"allow"}'); return 0
-    for seg in (s.strip() for s in re.split(r"[;&|\n]+", cmd) if s.strip()):
-        if seg.startswith("rm ") and re.search(r"\s-[a-zA-Z]*r[a-zA-Z]*f|\s-[a-zA-Z]*f[a-zA-Z]*r", seg):
-            if any(tok.rstrip("/") or "/" in CAT_RM for tok in seg.split()[1:] if tok in CAT_RM or (tok.rstrip("/") or "/") in CAT_RM):
-                print(json.dumps({"decision": "deny", "reason": "cmd-guard: blocked rm -rf on critical path"})); return 0
-        if SECRET_CMD_RE.search(seg) and SECRET_PATH_RE.search(seg) and not SAFE_ENV_RE.search(seg):
-            print(json.dumps({"decision": "deny", "reason": "cmd-guard: blocked printing secret or .env file"})); return 0
-        for rx, rsn in ASK_RES:
-            if rx.search(seg):
-                print(json.dumps({"decision": "force_ask", "reason": rsn})); return 0
+    cwd = str(p.get("cwd") or os.getcwd())
+    hit = _check_command(cmd, cwd)
+    if hit:
+        print(json.dumps({"decision": hit[0], "reason": hit[1]})); return 0
+    if re.search(r"\b(?:curl|wget)\b", cmd) and re.search(r"\|\s*(?:/bin/)?(?:sh|bash|zsh|dash|ksh)\b", cmd):
+        print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: remote download piped into a shell requires confirmation"})); return 0
+    if re.search(r"\bagy\s+plugin\s+(?:disable|uninstall)\b[^;&|]*\bagy-tune\b", cmd):
+        print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: disabling or removing agy-tune requires confirmation"})); return 0
     if bool(args.get("IsDaemon")) and os.environ.get("AGY_SSD_GUARD_DISABLE", "").lower() not in {"1","true","yes","on"} and not _has_unquoted_redirect(cmd):
         print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: daemon without output redirection may trigger agy O(T^2) task-*.log SSD write amplification; add '> /tmp/daemon.log 2>&1' or confirm"})); return 0
     print('{"decision":"allow"}'); return 0

@@ -8,6 +8,15 @@
 
 ---
 
+## Hardening (post-v1.5.0)
+
+- **Memory-safety fixes**: bounded string accumulation in `session-start` and `post-compact` (fixes ASan-reproduced stack overflows with long script names or long file paths), with ASan/UBSan regression tests in the pre-commit gate.
+- **npm dispatch fix**: `npx -y agy-tune doctor|audit|check|ledger` now falls back to the installed plugin binary instead of the minimal Python fallback; `npm pack` smoke verifies the tarball flow.
+- **Tighter `cmd-guard`**: blocks recursive `rm` on workspace/parent/critical paths (also with `sudo`, `sh -c`, `$()` and backticks), remote download piped to a shell, additional credential files, all `git push`/tag creation, and agy-tune self-disable.
+- **8.8 KiB byte-fit read budget**: default `read_file` byte cap lowered from 32 KB to 9,011 B to stay below Antigravity's spill cliff, and clamping trims `EndLine` to fit the byte budget instead of denying dense 200-line slices.
+
+---
+
 ## What's New in v1.5.0
 
 - **Session-Scoped Dedup v2 & Real Savings Accounting**: Full-session deduplication (`TTL=-1`), partial-overlap range trimming via native `overwrite`, per-session cache invalidation on compaction (no cross-session clobbering), and exact `saved_bytes` / `saved_lines` accounting in `events.jsonl` + `audit`.
@@ -25,16 +34,16 @@ flowchart LR
   Agent["Agent Session\n(CLI / Desktop)"] --> Rules["rules/AGENTS.md\n(CLI rg / Desktop Allowlist + Short Replies)"]
   Agent --> Hooks["hooks.json -> bin/agy-tune\n(Unified C99 ~2ms | fallback.py)"]
   Hooks --> SS["SessionStart\n(injectSteps snapshot <=800B)"]
-  Hooks --> RG["PreToolUse: read_file\n(250L/32KB clamp, binary dedup)"]
-  Hooks --> CG["PreToolUse: run_command\n(rm -rf / secrets / git / SQL)"]
+  Hooks --> RG["PreToolUse: read_file\n(250L/8.8KB byte-fit clamp, binary dedup)"]
+  Hooks --> CG["PreToolUse: run_command\n(rm / secrets / git / SQL / remote-pipe)"]
   Hooks --> PC["PreInvocation: post-compact\n(stat shortcut -> 1-shot restore)"]
   User["User / run.sh"] --> Diag["check | doctor | audit\nstatus | pause | resume | ledger"]
 ```
 
 1. **Anti-Bloat Rules (`rules/AGENTS.md`)**: Locate exact lines first (`rg -n` on CLI; allowlisted `grep -rn` / `git ls-files` on Desktop), read 150–200 line slices, batch commands, and reply conclusion-first.
 2. **Unified Native C99 Engine (`bin/agy-tune`, symlinked as `bin/context-guard`)**:
-   - `guard` (`read_file`): 250-line / 32 KB cap, single-pass scan, default `overwrite` 200-line auto-clamp, hashed session-scoped dedup cache (partial-overlap trimming, cleared on compaction), `<0.05 ms` `paused` sentinel.
-   - `cmd-guard` (`run_command`): `deny` catastrophic `rm -rf` & secret printing (`.env`, SSH private keys, OAuth creds); `force_ask` force-push, push to `main`/`master`, `git reset --hard`/`clean -f`, `docker prune`, destructive SQL.
+   - `guard` (`read_file`): 250-line / 8.8 KiB cap, byte-fit `overwrite` clamp (trims EndLine to stay within the byte budget instead of denying dense files), single-pass scan, hashed session-scoped dedup cache (partial-overlap trimming, cleared on compaction), `<0.05 ms` `paused` sentinel.
+   - `cmd-guard` (`run_command`): `deny` recursive `rm` on critical paths & secret printing (`.env`, SSH keys, cloud/npm/git credentials); `force_ask` workspace-root `rm`, remote download piped to a shell, all `git push` / `git tag` creation, `git reset --hard`/`clean -f`, `docker prune`, destructive SQL; unwraps `sudo`/`env`/`command`, `sh -c`, `$()` and backticks up to depth 3.
    - `session-start` & `post-compact`: strict `injectSteps` contract, `transcriptPath`-aware across CLI / Antigravity 2.0 / IDE.
 3. **1-Shot Diagnostics & Control (`check`, `doctor`, `audit`, `ledger`, `bench`)**: Detect zombie MCPs, static prefix bloat, duplicate skills, unhobble prompt anti-patterns, ghost plugins, stacked hooks, and historical session bloat trends.
 
@@ -100,9 +109,9 @@ npx -y agy-tune ledger show
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | Maximum allowed lines / slice span per `read_file` call |
-| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | Maximum allowed bytes per `read_file` call (guards minified files) |
+| `AGY_CONTEXT_GUARD_MAX_BYTES` | `9011` | Maximum allowed bytes per `read_file` call (8.8 KiB, under Antigravity's ~10 KB spill cliff; guards minified files) |
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` keeps dedup for the whole session until compaction; `0` disables; positive values set a seconds window |
-| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp` (default, native `overwrite` to 200 lines) or `deny` (hard block) |
+| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp` (default, native `overwrite` to <=200 lines and <=byte budget) or `deny` (hard block) |
 | `AGY_CONTEXT_GUARD_IMG_CTX_TOKENS` | `120000` | Context token threshold above which direct image reads are blocked (set `AGY_CONTEXT_GUARD_ALLOW_LONG_IMG=1` to bypass) |
 | `AGY_CMD_GUARD_DISABLE` | `0` | Set `1` to bypass `run_command` safety guard |
 | `AGY_SAFE_RM_ROOTS` | *(empty)* | Colon-separated extra directories where `rm -rf` is allowed without confirmation |

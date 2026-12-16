@@ -27,8 +27,9 @@ if (!cmd || cmd === "install") {
   if (has("agy")) run("agy", ["plugin", "disable", "agy-tune"]);
   fs.rmSync(pluginDir(), { recursive: true, force: true }); console.log("agy-tune: uninstalled.");
 } else if (["status","pause","resume","audit","doctor","ledger","check"].includes(cmd)) {
-  const nbin = path.join(PKG_ROOT, "bin/agy-tune");
-  if (fs.existsSync(nbin)) process.exit(run(nbin, [cmd, ...rest]).status ?? 1);
+  const candidates = [path.join(PKG_ROOT, "bin/agy-tune"), path.join(pluginDir(), "bin/agy-tune")];
+  const nbin = candidates.find((p) => fs.existsSync(p));
+  if (nbin) process.exit(run(nbin, [cmd, ...rest]).status ?? 1);
   process.exit(run("python3", [path.join(PKG_ROOT, "scripts/fallback.py"), cmd, ...rest]).status ?? 1);
 } else if (cmd === "bench" || cmd === "compact" || cmd === "ssd-audit") {
   const map = { bench: "bench.py", compact: "auto_compact.py", "ssd-audit": "ssd_audit.py" };

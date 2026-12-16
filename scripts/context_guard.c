@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +18,7 @@
 
 #define DEF_MAX_LINES 250
 #define DEF_CLAMP_LINES 200
-#define DEF_MAX_BYTES 32768
+#define DEF_MAX_BYTES 9011 /* 8.8 KiB: stay under Antigravity's ~10 KB tool-output spill cliff */
 #define DEF_DEDUP_SEC -1
 #define DEF_IMG_CTX_TOKENS 120000
 #define EVENT_ROTATE_BYTES 262144
@@ -115,6 +116,26 @@ static void fprint_jstr(FILE *fp, const char *s, size_t maxc) {
         else if (c == '\t') fputs("\\t", fp); else if (c < 0x20) fprintf(fp, "\\u%04x", c);
         else fputc(c, fp);
     }
+}
+
+static void append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (!buf || !cap || !pos || *pos >= cap - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    size_t remain = cap - 1 - *pos;
+    *pos = ((size_t)n >= remain) ? cap - 1 : (*pos + (size_t)n);
+}
+
+static const char *path_tail(const char *p, size_t keep, char *out, size_t cap) {
+    size_t l = strlen(p ? p : "");
+    if (l <= keep) { snprintf(out, cap, "%s", p ? p : ""); return out; }
+    const char *s = p + (l - keep);
+    while (*s && ((unsigned char)*s & 0xC0) == 0x80) s++;
+    snprintf(out, cap, "...%s", s);
+    return out;
 }
 
 static char *read_stdin_all(char *sbuf, size_t scap, size_t *out_len) {
@@ -348,11 +369,35 @@ static void scan_file_lb(const char *path, long stop_l, long stop_b, long cl_spa
             if (b[i] == '\n') l++;
         }
         lnl = (b[r - 1] == '\n');
-        if (cl_span > 0 && cb > stop_b) break; /* first cl_span lines already exceed max bytes: clamp is impossible */
+        /* Single-line minified giant: abort as soon as its first chunk exceeds the byte cap.
+           Multi-line dense files keep scanning until >stop_l lines so byte-fit clamping can still run. */
+        if (cl_span > 0 && cb > stop_b && (l == 0 || l > stop_l)) break;
         if (l > stop_l && by > stop_b && l >= cl_span) break;
     }
     if (by > 0 && !lnl) l++;
     close(fd); *ol = l; *ob = by; *ocl_b = cb;
+}
+
+/* Largest inclusive EndLine in [start, start+max_lines-1] whose byte span stays <= max_bytes.
+   Returns 0 when even the first line exceeds max_bytes (e.g. minified single-line file). */
+static long clamp_fit_end(const char *path, long start, long max_lines, long max_bytes) {
+    int fd = open(path, O_RDONLY); if (fd < 0) return 0;
+    char b[32768]; long cur = 1, total = 0, end = 0, limit = start + max_lines - 1; ssize_t r;
+    while ((r = read(fd, b, sizeof(b))) > 0) {
+        for (ssize_t i = 0; i < r; i++) {
+            if (cur < start) { if (b[i] == '\n') cur++; continue; }
+            if (cur > limit) { close(fd); return end; }
+            total++;
+            if (b[i] == '\n') {
+                if (total <= max_bytes) end = cur; else { close(fd); return end; }
+                cur++;
+                if (cur > limit) { close(fd); return end; }
+            } else if (total > max_bytes) { close(fd); return end; }
+        }
+    }
+    close(fd);
+    if (total > 0 && total <= max_bytes && cur >= start && cur <= limit) end = cur;
+    return end;
 }
 
 static long range_bytes_cap(const char *path, long s, long e, long cap) {
@@ -466,11 +511,14 @@ static int cmd_guard(void) {
     if (!hs && !he) {
         long fl = 0, fb = 0, cl_b = 0; scan_file_lb(path, ml, mb, cl_span, &fl, &fb, &cl_b);
         if (fl > ml) {
-            if (clamp && cl_b <= mb) {
-                eff_s = 1; eff_e = cl_span; need_clamp = true; clamp_reason = "clamped unbounded read";
-                saved_clamp_bytes = (long)st.st_size > cl_b ? (long)st.st_size - cl_b : 0;
+            long fe = clamp ? clamp_fit_end(path, 1, cl_span, mb) : 0;
+            if (fe >= 1) {
+                long fit_b = range_bytes_cap(path, 1, fe, 1024 * 1024);
+                eff_s = 1; eff_e = fe; need_clamp = true;
+                clamp_reason = fe < cl_span ? "clamped unbounded read to byte budget" : "clamped unbounded read";
+                saved_clamp_bytes = (long)st.st_size > fit_b ? (long)st.st_size - fit_b : 0;
             } else {
-                snprintf(msg, sizeof(msg), "context-guard: %s >%ldL. Next: rg -n then read <=200L slice.", bn, ml);
+                snprintf(msg, sizeof(msg), "context-guard: %s >%ldL or >%ldB. Next: rg -n then read a <=%ldL slice within %ldB.", bn, ml, mb, cl_span, mb);
                 emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
             }
         } else if (fb > mb) {
@@ -482,31 +530,41 @@ static int cmd_guard(void) {
     } else if (he) {
         long sp = eff_e - eff_s + 1;
         if (sp > ml) {
-            long ce = eff_s + cl_span - 1;
-            long cl_b = range_bytes_cap(path, eff_s, ce, mb);
             long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
-            if (clamp && cl_b <= mb) {
-                eff_e = ce; need_clamp = true; clamp_reason = "clamped oversized span";
+            long fe = clamp ? clamp_fit_end(path, eff_s, cl_span, mb) : 0;
+            if (fe >= eff_s) {
+                long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
+                eff_e = fe; need_clamp = true;
+                clamp_reason = fe < eff_s + cl_span - 1 ? "clamped oversized span to byte budget" : "clamped oversized span";
                 saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
-                saved_clamp_lines = sp > cl_span ? sp - cl_span : 0;
+                saved_clamp_lines = sp > (fe - eff_s + 1) ? sp - (fe - eff_s + 1) : 0;
             } else {
-                snprintf(msg, sizeof(msg), "context-guard: span %ld-%ld (%ldL) >%ldL on %s. Next: read <=200L.", eff_s, eff_e, sp, ml, bn);
+                snprintf(msg, sizeof(msg), "context-guard: span %ld-%ld (%ldL) >%ldL or >%ldB on %s. Next: read <=%ldL and <=%ldB.", eff_s, eff_e, sp, ml, mb, bn, cl_span, mb);
                 emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
             }
         } else if (range_bytes_cap(path, eff_s, eff_e, mb) > mb) {
-            long saved_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
-            snprintf(msg, sizeof(msg), "context-guard: slice %ld-%ld of %s >%ldB. Next: narrow range or use rg.", eff_s, eff_e, bn, mb);
-            emit_deny("deny", bn, eff_s, eff_e, msg, saved_b, sp); return 0;
+            long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
+            long fe = clamp ? clamp_fit_end(path, eff_s, sp, mb) : 0;
+            if (fe >= eff_s) {
+                long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
+                eff_e = fe; need_clamp = true; clamp_reason = "clamped slice to byte budget";
+                saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
+                saved_clamp_lines = sp > (fe - eff_s + 1) ? sp - (fe - eff_s + 1) : 0;
+            } else {
+                snprintf(msg, sizeof(msg), "context-guard: slice %ld-%ld of %s >%ldB. Next: narrow range or use rg.", eff_s, eff_e, bn, mb);
+                emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
+            }
         }
     } else {
-        long ce = eff_s + cl_span - 1;
-        long cl_b = range_bytes_cap(path, eff_s, ce, mb);
         long req_b = range_bytes_cap(path, eff_s, 2000000000L, 1024 * 1024);
-        if (clamp && cl_b <= mb) {
-            eff_e = ce; need_clamp = true; clamp_reason = "clamped open-ended read";
+        long fe = clamp ? clamp_fit_end(path, eff_s, cl_span, mb) : 0;
+        if (fe >= eff_s) {
+            long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
+            eff_e = fe; need_clamp = true;
+            clamp_reason = fe < eff_s + cl_span - 1 ? "clamped open-ended read to byte budget" : "clamped open-ended read";
             saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
         } else {
-            snprintf(msg, sizeof(msg), "context-guard: open-ended StartLine=%ld on %s. Next: set EndLine<=%ld.", eff_s, bn, ce);
+            snprintf(msg, sizeof(msg), "context-guard: open-ended StartLine=%ld on %s. Next: set EndLine within %ld lines and %ld bytes.", eff_s, bn, cl_span, mb);
             emit_deny("deny", bn, eff_s, 0, msg, req_b, 0); return 0;
         }
     }
@@ -588,8 +646,9 @@ static int cmd_session_start(void) {
         || !strcmp(cwd,"/home") || !strcmp(cwd,"/System") || !strcmp(cwd,"/tmp") || !strcmp(cwd,"/private/tmp")
         || (hm && !strcmp(cwd, hm))) { puts("{}"); return 0; }
 
-    char out[2048], br[128], ml[512] = ""; int pos = snprintf(out, sizeof(out), "[agy-tune snapshot] project=%s", base_name(cwd)), mp = 0;
-    if (read_git_branch(cwd, br, sizeof(br))) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ngit: %s", br);
+    char out[2048], br[128], ml[512] = ""; size_t pos = 0, mp = 0;
+    append_fmt(out, sizeof(out), &pos, "[agy-tune snapshot] project=%s", base_name(cwd));
+    if (read_git_branch(cwd, br, sizeof(br))) append_fmt(out, sizeof(out), &pos, "\ngit: %s", br);
 
     char pkgp[4120]; join_path(pkgp, sizeof(pkgp), cwd, "package.json");
     FILE *pf = fopen(pkgp, "r");
@@ -601,14 +660,14 @@ static int cmd_session_start(void) {
             while (*p && *p != '}' && cnt < 8) {
                 char k[64]; p = parse_jstr(p, k, sizeof(k)); if (!p) break;
                 p = skip_ws(p); if (*p != ':') break; p = skip_jval(p + 1); if (!p) break;
-                mp += snprintf(ml + mp, sizeof(ml) - (size_t)mp, "%s%s", cnt++ ? "," : "npm: ", k);
+                append_fmt(ml, sizeof(ml), &mp, "%s%s", cnt++ ? "," : "npm: ", k);
                 p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
             }
         }
     }
     const char *mk[] = {"pyproject.toml","Makefile","Cargo.toml","go.mod",NULL};
-    for (int i = 0; mk[i]; i++) { char fp[4120]; join_path(fp, sizeof(fp), cwd, mk[i]); if (access(fp, F_OK) == 0) mp += snprintf(ml + mp, sizeof(ml) - (size_t)mp, "%s%s", mp ? " | " : "", mk[i]); }
-    if (mp) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\nmanifests: %s", ml);
+    for (int i = 0; mk[i]; i++) { char fp[4120]; join_path(fp, sizeof(fp), cwd, mk[i]); if (access(fp, F_OK) == 0) append_fmt(ml, sizeof(ml), &mp, "%s%s", mp ? " | " : "", mk[i]); }
+    if (mp) append_fmt(out, sizeof(out), &pos, "\nmanifests: %s", ml);
 
     DIR *dp = opendir(cwd);
     if (dp) {
@@ -634,22 +693,22 @@ static int cmd_session_start(void) {
             }
             qsort(ents, n, sizeof(DirEnt), cmp_de);
             if (n > 0) {
-                pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "\ntree: ");
+                append_fmt(out, sizeof(out), &pos, "\ntree: ");
                 for (size_t i = 0; i < n && i < 18 && pos < SNAP_MAX_BYTES - 48; i++) {
-                    if (i) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, ", ");
-                    pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s%s", ents[i].name, ents[i].is_dir ? "/" : "");
+                    if (i) append_fmt(out, sizeof(out), &pos, ", ");
+                    append_fmt(out, sizeof(out), &pos, "%s%s", ents[i].name, ents[i].is_dir ? "/" : "");
                     if (ents[i].is_dir) {
                         char sdp[4120]; join_path(sdp, sizeof(sdp), cwd, ents[i].name); DIR *sub = opendir(sdp);
                         if (sub) {
                             char sn[3][64]; int sc = 0; struct dirent *se;
                             while ((se = readdir(sub)) && sc < 3) if (se->d_name[0]!='.' && !in_list(se->d_name, SKIP_DIRS)) snprintf(sn[sc++], 64, "%s", se->d_name);
                             closedir(sub);
-                            if (sc) { pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "["); for (int j=0;j<sc;j++) pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "%s%s", j?",":"", sn[j]); pos += snprintf(out+pos, sizeof(out)-(size_t)pos, "]"); }
+                            if (sc) { append_fmt(out, sizeof(out), &pos, "["); for (int j=0;j<sc;j++) append_fmt(out, sizeof(out), &pos, "%s%s", j?",":"", sn[j]); append_fmt(out, sizeof(out), &pos, "]"); }
                         }
                     }
                 }
-                if (dated && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d dated)", dated);
-                if (media && pos < SNAP_MAX_BYTES - 24) pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " (+%d bin)", media);
+                if (dated && pos < SNAP_MAX_BYTES - 24) append_fmt(out, sizeof(out), &pos, " (+%d dated)", dated);
+                if (media && pos < SNAP_MAX_BYTES - 24) append_fmt(out, sizeof(out), &pos, " (+%d bin)", media);
             }
             free(ents);
         }
@@ -1128,6 +1187,11 @@ static bool is_secret_path_seg(const char *seg) {
         return false;
     if (ci_find(seg, ".modal.toml") || ci_find(seg, "antigravity-oauth-token") || ci_find(seg, "oauth_creds.json"))
         return true;
+    static const char *const SECRET_FILES[] = {
+        ".aws/credentials", ".npmrc", ".netrc", ".pypirc", ".git-credentials",
+        ".kube/config", "application_default_credentials.json", ".docker/config.json", NULL
+    };
+    for (int i = 0; SECRET_FILES[i]; i++) if (ci_find(seg, SECRET_FILES[i])) return true;
     const char *id = ci_find(seg, "id_rsa");
     if (!id) id = ci_find(seg, "id_ed25519");
     if (id) {
@@ -1266,62 +1330,191 @@ static void track_safe_assignment(const char *seg, const char *cwd, SafeVarSet *
     } else if (rawv[0] && !has_parent_trav(rawv)) {
         const char *hm = getenv("HOME");
         char roots[16][4096]; int nr = build_safe_rm_roots(cwd, roots);
-        char ex[4096], rp[4096]; expand_target(rawv, ex, sizeof(ex));
+        char ex[4096], rp[4096], crp[4096]; expand_target(rawv, ex, sizeof(ex));
         const char *chk = realpath(ex, rp) ? rp : ex;
-        if (is_agy_scratch_path(chk, hm)) is_safe = true;
-        else {
-            for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { is_safe = true; break; }
+        const char *cwd_rp = realpath(cwd, crp) ? crp : cwd;
+        if (strcmp(chk, cwd) && strcmp(chk, cwd_rp)) {
+            if (is_agy_scratch_path(chk, hm)) is_safe = true;
+            else {
+                for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { is_safe = true; break; }
+            }
         }
     }
     if (is_safe) safe_var_add(sv, vn);
     else safe_var_remove(sv, vn);
 }
 
-static bool check_segment_guard(const char *seg, const char *cwd, const SafeVarSet *sv, const char **dec_out, char *rsn, size_t rcap) {
+static bool is_shell_name(const char *b) {
+    return !strcmp(b, "sh") || !strcmp(b, "bash") || !strcmp(b, "zsh") || !strcmp(b, "dash") || !strcmp(b, "ksh");
+}
+
+static void strip_wrappers(char toks[][512], int nt, int *start_out) {
+    int i = 0;
+    for (int guard = 0; guard < 8 && i < nt; guard++) {
+        const char *w = base_name(toks[i]);
+        if (!strcmp(w, "sudo") || !strcmp(w, "doas")) {
+            i++;
+            while (i < nt && toks[i][0] == '-') {
+                bool takes = (strlen(toks[i]) == 2 && strchr("ugpCDhrtT", toks[i][1])) ||
+                             !strcmp(toks[i], "--user") || !strcmp(toks[i], "--group");
+                i += takes ? 2 : 1;
+            }
+            continue;
+        }
+        if (!strcmp(w, "env")) {
+            i++;
+            while (i < nt && (toks[i][0] == '-' || strchr(toks[i], '='))) {
+                bool takes = (strlen(toks[i]) == 2 && strchr("uSC", toks[i][1])) ||
+                             !strcmp(toks[i], "--unset") || !strcmp(toks[i], "--chdir");
+                i += takes ? 2 : 1;
+            }
+            continue;
+        }
+        if (!strcmp(w, "command") || !strcmp(w, "builtin") || !strcmp(w, "nohup") || !strcmp(w, "time") || !strcmp(w, "exec")) {
+            i++;
+            while (i < nt && toks[i][0] == '-') i++;
+            continue;
+        }
+        break;
+    }
+    if (i > nt) i = nt;
+    *start_out = i;
+}
+
+static int extract_subs(const char *seg, char subs[][1024], int max_subs) {
+    int n = 0;
+    for (int pass = 0; pass < 2 && n < max_subs; pass++) {
+        char q = 0;
+        for (const char *p = seg; *p && n < max_subs; p++) {
+            if (q == '\'') { if (*p == '\'') q = 0; continue; }
+            if (*p == '\\' && q != '\'' && p[1]) { p++; continue; }
+            if (!q && (*p == '\'' || *p == '"')) { q = *p; continue; }
+            if (q == '"' && *p == '"') { q = 0; continue; }
+            if (pass == 0 && p[0] == '$' && p[1] == '(') {
+                const char *s = p + 2, *e = s; int d = 1; char iq = 0;
+                for (; *e; e++) {
+                    if (iq == '\'') { if (*e == '\'') iq = 0; continue; }
+                    if (*e == '\\' && iq != '\'' && e[1]) { e++; continue; }
+                    if (!iq && (*e == '\'' || *e == '"')) { iq = *e; continue; }
+                    if (iq == '"' && *e == '"') { iq = 0; continue; }
+                    if (!iq && *e == '(') d++;
+                    else if (!iq && *e == ')') { if (--d == 0) break; }
+                }
+                if (d == 0 && *e == ')' && e > s) {
+                    size_t len = (size_t)(e - s); if (len >= 1024) len = 1023;
+                    memcpy(subs[n], s, len); subs[n][len] = '\0'; n++;
+                    p = e;
+                }
+            } else if (pass == 1 && *p == '`') {
+                const char *s = p + 1, *e = s;
+                while (*e && *e != '`') { if (*e == '\\' && e[1]) e++; e++; }
+                if (*e == '`' && e > s) {
+                    size_t len = (size_t)(e - s); if (len >= 1024) len = 1023;
+                    memcpy(subs[n], s, len); subs[n][len] = '\0'; n++;
+                    p = e;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+static bool remote_pipe_exec(const char *cmd) {
+    if (!ci_find(cmd, "curl") && !ci_find(cmd, "wget")) return false;
+    char q = 0;
+    for (const char *p = cmd; *p; p++) {
+        if (q == '\'') { if (*p == '\'') q = 0; continue; }
+        if (*p == '\\' && q != '\'' && p[1]) { p++; continue; }
+        if (!q && (*p == '\'' || *p == '"')) { q = *p; continue; }
+        if (q == '"' && *p == '"') { q = 0; continue; }
+        if (q) continue;
+        if (*p == '|') {
+            const char *n = p + 1;
+            if (*n == '|' || *n == '&') { p++; continue; }
+            while (*n == ' ' || *n == '\t') n++;
+            if (!strncmp(n, "sh", 2) || !strncmp(n, "bash", 4) || !strncmp(n, "zsh", 3) ||
+                !strncmp(n, "dash", 4) || !strncmp(n, "ksh", 3) || !strncmp(n, "/bin/sh", 7) || !strncmp(n, "/bin/bash", 9))
+                return true;
+        }
+    }
+    if ((ci_find(cmd, "<(") || ci_find(cmd, "< (")) && (ci_find(cmd, "sh ") || ci_find(cmd, "bash ") || ci_find(cmd, "zsh "))) return true;
+    return false;
+}
+
+static bool guard_command_depth(const char *cmd, const char *cwd, SafeVarSet *sv, int depth,
+                                const char **dec_out, char *rsn, size_t rcap);
+
+static bool check_segment_guard(const char *seg, const char *cwd, SafeVarSet *sv, int depth,
+                                const char **dec_out, char *rsn, size_t rcap) {
+    if (depth < 3) {
+        char subs[8][1024]; int ns = extract_subs(seg, subs, 8);
+        for (int i = 0; i < ns; i++)
+            if (guard_command_depth(subs[i], cwd, sv, depth + 1, dec_out, rsn, rcap)) return true;
+    }
     char toks[32][512]; int nt = tokenize_seg(seg, toks, 32);
     if (nt <= 0) return false;
-    const char *b0 = base_name(toks[0]);
+    int off = 0; strip_wrappers(toks, nt, &off);
+    if (off >= nt) return false;
+    char (*T)[512] = toks + off; int N = nt - off;
+    const char *b0 = base_name(T[0]);
 
-    /* 1. rm -rf guardrail */
-    if (!strcmp(b0, "rm")) {
-        bool hr = false, hf = false, eo = false;
-        const char *targs[32]; int nta = 0;
-        for (int i = 1; i < nt; i++) {
-            if (!eo && !strcmp(toks[i], "--")) { eo = true; continue; }
-            if (!eo && toks[i][0] == '-' && toks[i][1]) {
-                if (toks[i][1] == '-') {
-                    if (!strcmp(toks[i], "--recursive")) hr = true;
-                    else if (!strcmp(toks[i], "--force")) hf = true;
-                } else {
-                    for (const char *c = toks[i] + 1; *c; c++) { if (*c == 'r' || *c == 'R') hr = true; if (*c == 'f') hf = true; }
-                }
-            } else if (nta < 32) targs[nta++] = toks[i];
+    /* 0. Nested shell: sh -c / bash -c / zsh -c */
+    if (is_shell_name(b0)) {
+        for (int i = 1; i < N; i++) if (!strcmp(T[i], "-c") && i + 1 < N) {
+            if (depth >= 3) {
+                *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: nested shell command exceeds inspection depth"); return true;
+            }
+            return guard_command_depth(T[i + 1], cwd, sv, depth + 1, dec_out, rsn, rcap);
         }
-        if (hr && hf) {
+    }
+
+    /* 1. Recursive rm guardrail (with or without -f) */
+    if (!strcmp(b0, "rm")) {
+        bool hr = false, eo = false;
+        const char *targs[32]; int nta = 0;
+        for (int i = 1; i < N; i++) {
+            if (!eo && !strcmp(T[i], "--")) { eo = true; continue; }
+            if (!eo && T[i][0] == '-' && T[i][1]) {
+                if (T[i][1] == '-') {
+                    if (!strcmp(T[i], "--recursive")) hr = true;
+                } else {
+                    for (const char *c = T[i] + 1; *c; c++) if (*c == 'r' || *c == 'R') { hr = true; break; }
+                }
+            } else if (nta < 32) targs[nta++] = T[i];
+        }
+        if (hr) {
             const char *hm = getenv("HOME");
             char roots[16][4096]; int nr = build_safe_rm_roots(cwd, roots);
+            char crp[4096]; const char *cwd_rp = realpath(cwd, crp) ? crp : cwd;
             for (int i = 0; i < nta; i++) {
                 const char *rt = targs[i];
                 char norm[512]; snprintf(norm, sizeof(norm), "%s", rt);
                 size_t nl = strlen(norm); while (nl > 1 && norm[nl-1] == '/') norm[--nl] = '\0';
-                if (in_list(rt, CAT_RM_PATHS) || in_list(norm, CAT_RM_PATHS) || (hm && *hm && !strcmp(norm, hm))) {
-                    *dec_out = "deny"; snprintf(rsn, rcap, "cmd-guard: blocked rm -rf on critical path (%s)", rt); return true;
+                if (!strcmp(norm, ".") || !strcmp(norm, "..")) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: recursive rm on workspace/parent path (%s) requires confirmation", rt); return true;
+                }
+                if (in_list(rt, CAT_RM_PATHS) || in_list(norm, CAT_RM_PATHS) || (hm && *hm && (!strcmp(norm, hm) || !strcmp(norm, "~") || !strcmp(norm, "~/")))) {
+                    *dec_out = "deny"; snprintf(rsn, rcap, "cmd-guard: blocked recursive rm on critical path (%s)", rt); return true;
                 }
                 if (rt[0] == '/' || rt[0] == '~' || rt[0] == '$') {
                     bool safe = is_safe_var_ref(rt, sv);
                     if (!safe) {
                         char ex[4096], rp[4096]; expand_target(rt, ex, sizeof(ex));
+                        size_t el = strlen(ex); while (el > 1 && ex[el-1] == '/') ex[--el] = '\0';
                         const char *chk = realpath(ex, rp) ? rp : ex;
+                        if (!strcmp(chk, cwd) || !strcmp(chk, cwd_rp)) {
+                            *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: recursive rm on workspace root (%s) requires confirmation", rt); return true;
+                        }
                         if (is_agy_scratch_path(chk, hm)) safe = true;
                         else {
                             for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { safe = true; break; }
                         }
                     }
                     if (!safe) {
-                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: rm -rf outside workspace/tmp (%s) requires confirmation", rt); return true;
+                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: recursive rm outside workspace/tmp (%s) requires confirmation", rt); return true;
                     }
                 } else if (has_parent_trav(rt)) {
-                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: rm -rf with parent traversal (%s) requires confirmation", rt); return true;
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: recursive rm with parent traversal (%s) requires confirmation", rt); return true;
                 }
             }
         }
@@ -1335,32 +1528,27 @@ static bool check_segment_guard(const char *seg, const char *cwd, const SafeVarS
     /* 3. Destructive git guardrails */
     if (!strcmp(b0, "git")) {
         int sub_i = -1;
-        for (int i = 1; i < nt; i++) {
-            if (!strcmp(toks[i], "-C") || !strcmp(toks[i], "-c") || !strcmp(toks[i], "--git-dir") || !strcmp(toks[i], "--work-tree")) { i++; continue; }
-            if (toks[i][0] == '-') continue;
+        for (int i = 1; i < N; i++) {
+            if (!strcmp(T[i], "-C") || !strcmp(T[i], "-c") || !strcmp(T[i], "--git-dir") || !strcmp(T[i], "--work-tree")) { i++; continue; }
+            if (T[i][0] == '-') continue;
             sub_i = i; break;
         }
         if (sub_i > 0) {
-            const char *sub = toks[sub_i];
+            const char *sub = T[sub_i];
             if (!strcmp(sub, "push")) {
-                for (int i = sub_i + 1; i < nt; i++) {
-                    if (!strcmp(toks[i], "--force") || !strcmp(toks[i], "--force-with-lease") || !strcmp(toks[i], "-f") || (toks[i][0] == '+' && toks[i][1])) {
-                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git push --force/-f requires confirmation"); return true;
-                    }
-                }
-                for (int i = sub_i + 1; i < nt; i++) {
-                    const char *t = toks[i], *col = strrchr(t, ':');
-                    const char *ref = col ? col + 1 : t;
-                    if (!strcmp(ref, "main") || !strcmp(ref, "master")) {
-                        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: direct git push to main/master requires confirmation"); return true;
-                    }
+                *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git push requires explicit user confirmation"); return true;
+            } else if (!strcmp(sub, "tag")) {
+                bool list_mode = (N == sub_i + 1);
+                for (int i = sub_i + 1; i < N; i++) if (!strcmp(T[i], "-l") || !strcmp(T[i], "--list")) list_mode = true;
+                if (!list_mode) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git tag creation requires explicit user confirmation"); return true;
                 }
             } else if (!strcmp(sub, "reset")) {
-                for (int i = sub_i + 1; i < nt; i++) if (!strcmp(toks[i], "--hard")) {
+                for (int i = sub_i + 1; i < N; i++) if (!strcmp(T[i], "--hard")) {
                     *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git reset --hard or git clean -f requires confirmation"); return true;
                 }
             } else if (!strcmp(sub, "clean")) {
-                for (int i = sub_i + 1; i < nt; i++) if (toks[i][0] == '-' && toks[i][1] != '-' && strchr(toks[i] + 1, 'f')) {
+                for (int i = sub_i + 1; i < N; i++) if (T[i][0] == '-' && T[i][1] != '-' && strchr(T[i] + 1, 'f')) {
                     *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git reset --hard or git clean -f requires confirmation"); return true;
                 }
             }
@@ -1368,11 +1556,34 @@ static bool check_segment_guard(const char *seg, const char *cwd, const SafeVarS
     }
 
     /* 4. Destructive docker guardrails */
-    if (!strcmp(b0, "docker") && nt >= 3) {
-        if ((!strcmp(toks[1], "system") && !strcmp(toks[2], "prune")) ||
-            (!strcmp(toks[1], "volume") && (!strcmp(toks[2], "prune") || !strcmp(toks[2], "rm")))) {
+    if (!strcmp(b0, "docker") && N >= 3) {
+        if ((!strcmp(T[1], "system") && !strcmp(T[2], "prune")) ||
+            (!strcmp(T[1], "volume") && (!strcmp(T[2], "prune") || !strcmp(T[2], "rm")))) {
             *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: docker prune/volume rm requires confirmation"); return true;
         }
+    }
+    return false;
+}
+
+static bool guard_command_depth(const char *cmd, const char *cwd, SafeVarSet *sv, int depth,
+                                const char **dec_out, char *rsn, size_t rcap) {
+    const char *p = cmd;
+    while (*p) {
+        char seg[4096]; size_t k = 0; char q = 0;
+        while (*p) {
+            if (!q && (*p == ';' || *p == '&' || *p == '|' || *p == '\n')) {
+                while (*p == ';' || *p == '&' || *p == '|' || *p == '\n') p++;
+                break;
+            }
+            if (!q && (*p == '\'' || *p == '"')) q = *p;
+            else if (q && *p == q) q = 0;
+            else if (*p == '\\' && q != '\'' && p[1] && k + 2 < sizeof(seg)) { seg[k++] = *p++; seg[k++] = *p++; continue; }
+            if (k + 1 < sizeof(seg)) seg[k++] = *p;
+            p++;
+        }
+        seg[k] = '\0';
+        track_safe_assignment(seg, cwd, sv);
+        if (check_segment_guard(seg, cwd, sv, depth, dec_out, rsn, rcap)) return true;
     }
     return false;
 }
@@ -1414,26 +1625,20 @@ static int cmd_shell_guard(void) {
 
     const char *dec = NULL; char rsn[512] = "";
     SafeVarSet sv; memset(&sv, 0, sizeof(sv));
-    /* Split into segments by ; & | outside quotes */
-    const char *p = cmd;
-    while (*p) {
-        char seg[4096]; size_t k = 0; char q = 0;
-        while (*p) {
-            if (!q && (*p == ';' || *p == '&' || *p == '|' || *p == '\n')) {
-                while (*p == ';' || *p == '&' || *p == '|' || *p == '\n') p++;
-                break;
-            }
-            if (!q && (*p == '\'' || *p == '"')) q = *p;
-            else if (q && *p == q) q = 0;
-            else if (*p == '\\' && q != '\'' && p[1] && k + 2 < sizeof(seg)) { seg[k++] = *p++; seg[k++] = *p++; continue; }
-            if (k + 1 < sizeof(seg)) seg[k++] = *p;
-            p++;
-        }
-        seg[k] = '\0';
-        track_safe_assignment(seg, cwd, &sv);
-        if (check_segment_guard(seg, cwd, &sv, &dec, rsn, sizeof(rsn))) {
-            emit_cmd_dec(dec, cmd, rsn); return 0;
-        }
+    if (guard_command_depth(cmd, cwd, &sv, 0, &dec, rsn, sizeof(rsn))) {
+        emit_cmd_dec(dec, cmd, rsn); return 0;
+    }
+
+    /* 4b. Remote download piped into a shell */
+    if (remote_pipe_exec(cmd)) {
+        emit_cmd_dec("force_ask", cmd, "cmd-guard: remote download piped into a shell requires confirmation");
+        return 0;
+    }
+
+    /* 4c. Guard self-protection */
+    if ((ci_find(cmd, "agy plugin disable") || ci_find(cmd, "agy plugin uninstall")) && ci_find(cmd, "agy-tune")) {
+        emit_cmd_dec("force_ask", cmd, "cmd-guard: disabling or removing agy-tune requires confirmation");
+        return 0;
     }
 
     /* 5. Destructive SQL (full command scan) */
@@ -1486,11 +1691,11 @@ static int cmd_stop_compact(const char *argv0) {
 
     const char *gh = getenv("AGY_HOME");
     if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
-    const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
-    if (!app || !*app) app = "antigravity-cli";
+    const char *hm = getenv("HOME");
     char gdir[4096];
     if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
     else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
+    const char *app = get_app_data_dir(gdir);
     if (!tp[0]) snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
 
     FILE *f = fopen(tp, "rb");
@@ -1653,11 +1858,11 @@ static int cmd_post_compact(void) {
     if (!tp[0]) {
         const char *gh = getenv("AGY_HOME");
         if (!gh || !*gh) gh = getenv("AGY_GEMINI_DIR");
-        const char *hm = getenv("HOME"), *app = getenv("AGY_APP_DATA_DIR");
-        if (!app || !*app) app = "antigravity-cli";
+        const char *hm = getenv("HOME");
         char gdir[4096];
         if (gh && *gh) snprintf(gdir, sizeof(gdir), "%s", gh);
         else snprintf(gdir, sizeof(gdir), "%s/.gemini", hm ? hm : "");
+        const char *app = get_app_data_dir(gdir);
         snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
     }
 
@@ -1792,16 +1997,15 @@ static int cmd_post_compact(void) {
 
     if (rcnt == 0 && !br[0]) { puts("{}"); return 0; }
 
-    char msg[720]; int pos = snprintf(msg, sizeof(msg), "[agy-tune post-compact]");
-    if (br[0]) pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | branch=%s", br);
+    char msg[720], sp[104]; size_t pos = 0;
+    append_fmt(msg, sizeof(msg), &pos, "[agy-tune post-compact]");
+    if (br[0]) append_fmt(msg, sizeof(msg), &pos, " | branch=%.48s", br);
     if (rcnt > 0) {
-        pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | pre-compact files: ");
-        for (int i = 0; i < rcnt && pos < (int)sizeof(msg) - 160; i++) {
-            pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, "%s[%s] %s", i ? ", " : "", redit[i] ? "edit" : "read", rpaths[i]);
-        }
+        append_fmt(msg, sizeof(msg), &pos, " | pre-compact files: ");
+        for (int i = 0; i < rcnt && pos < sizeof(msg) - 160; i++)
+            append_fmt(msg, sizeof(msg), &pos, "%s[%s] %s", i ? ", " : "", redit[i] ? "edit" : "read", path_tail(rpaths[i], 56, sp, sizeof(sp)));
     }
-    pos += snprintf(msg + pos, sizeof(msg) - (size_t)pos, " | Do not re-run completed side-effectful commands; read transcript.jsonl by line slice if earlier detail is needed.");
-    if (pos > 700) { strcpy(msg + 697, "..."); }
+    append_fmt(msg, sizeof(msg), &pos, " | Do not re-run completed side-effectful commands; read transcript.jsonl by line slice if earlier detail is needed.");
 
     char cid12[16], rsn[64];
     snprintf(cid12, sizeof(cid12), "%.12s", cid);

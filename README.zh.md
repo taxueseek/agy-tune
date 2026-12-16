@@ -78,9 +78,9 @@ npx -y agy-tune ledger show
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数或切片跨度 |
-| `AGY_CONTEXT_GUARD_MAX_BYTES` | `32768` | 单次 `read_file` 允许的最大字节数（拦截压缩单行大文件） |
+| `AGY_CONTEXT_GUARD_MAX_BYTES` | `9011` | 单次 `read_file` 允许的最大字节数（8.8 KiB，低于 Antigravity 约 10 KB 落盘阈值；拦截压缩单行大文件） |
 | `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` 为会话级去重直到压缩；`0` 关闭；正数为秒级时间窗 |
-| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为 200 行）或 `deny`（硬拦截） |
+| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为不超过 200 行且不超过字节上限）或 `deny`（硬拦截） |
 | `AGY_CONTEXT_GUARD_IMG_CTX_TOKENS` | `120000` | 触发长上下文读图硬拦截的 token 阈值（设 `AGY_CONTEXT_GUARD_ALLOW_LONG_IMG=1` 可临时放行） |
 | `AGY_CMD_GUARD_DISABLE` | `0` | 设为 `1` 跳过 `run_command` 安全守卫 |
 | `AGY_SAFE_RM_ROOTS` | *(空)* | 冒号分隔的额外安全目录列表，允许直接 `rm -rf` 而无需二次确认 |
