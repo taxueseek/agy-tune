@@ -1131,7 +1131,116 @@ static bool is_secret_path_seg(const char *seg) {
     }
     return false;
 }
-static bool check_segment_guard(const char *seg, const char *cwd, const char **dec_out, char *rsn, size_t rcap) {
+typedef struct { char names[16][64]; int count; } SafeVarSet;
+static bool is_valid_vname(const char *s, size_t len) {
+    if (!len || len >= 64 || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (size_t i = 1; i < len; i++) if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) return false;
+    return true;
+}
+static void safe_var_add(SafeVarSet *sv, const char *name) {
+    if (!sv || !name || !*name) return;
+    for (int i = 0; i < sv->count; i++) if (!strcmp(sv->names[i], name)) return;
+    if (sv->count < 16) snprintf(sv->names[sv->count++], 64, "%s", name);
+}
+static void safe_var_remove(SafeVarSet *sv, const char *name) {
+    if (!sv || !name || !*name) return;
+    for (int i = 0; i < sv->count; i++) {
+        if (!strcmp(sv->names[i], name)) {
+            sv->names[i][0] = '\0';
+            if (i + 1 < sv->count) memmove(sv->names[i], sv->names[i + 1], (size_t)(sv->count - i - 1) * 64);
+            sv->count--;
+            return;
+        }
+    }
+}
+static bool safe_var_has(const SafeVarSet *sv, const char *name) {
+    if (!sv || !name || !*name) return false;
+    for (int i = 0; i < sv->count; i++) if (!strcmp(sv->names[i], name)) return true;
+    return false;
+}
+static bool is_agy_scratch_path(const char *p, const char *hm) {
+    if (!p || !*p || has_parent_trav(p)) return false;
+    const char *gh = getenv("AGY_HOME");
+    char pref[4160];
+    if (gh && *gh) snprintf(pref, sizeof(pref), "%s/antigravity-cli/brain/", gh);
+    else if (hm && *hm) snprintf(pref, sizeof(pref), "%s/.gemini/antigravity-cli/brain/", hm);
+    else return false;
+    size_t pl = strlen(pref);
+    if (strncmp(p, pref, pl) != 0) return false;
+    const char *sc = strstr(p + pl, "/scratch");
+    return sc && (sc[8] == '\0' || sc[8] == '/');
+}
+static int build_safe_rm_roots(const char *cwd, char roots[10][4096]) {
+    const char *hm = getenv("HOME"), *td = getenv("TMPDIR");
+    int nr = 0;
+    snprintf(roots[nr++], 4096, "/tmp");
+    snprintf(roots[nr++], 4096, "/private/tmp");
+    if (td && *td && nr < 10) { snprintf(roots[nr++], 4096, "%s", td); char rp[4096]; if (realpath(td, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp); }
+    if (hm && *hm) {
+        if (nr < 10) snprintf(roots[nr++], 4096, "%s/tmp", hm);
+        if (nr < 10) snprintf(roots[nr++], 4096, "%s/scratch", hm);
+        if (nr < 10) snprintf(roots[nr++], 4096, "%s/.t3/scratch", hm);
+    }
+    if (cwd && *cwd && nr < 10) {
+        snprintf(roots[nr++], 4096, "%s", cwd);
+        char rp[4096]; if (realpath(cwd, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp);
+    }
+    return nr;
+}
+static bool is_safe_var_ref(const char *rt, const SafeVarSet *sv) {
+    if (!rt || rt[0] != '$' || !sv || !sv->count || has_parent_trav(rt)) return false;
+    char vn[64] = ""; size_t k = 0;
+    const char *p = rt + 1;
+    if (*p == '{') {
+        p++;
+        while (*p && *p != '}' && k + 1 < sizeof(vn)) vn[k++] = *p++;
+        if (*p != '}') return false;
+        p++;
+    } else {
+        while (*p && (isalnum((unsigned char)*p) || *p == '_') && k + 1 < sizeof(vn)) vn[k++] = *p++;
+    }
+    vn[k] = '\0';
+    if (!is_valid_vname(vn, k)) return false;
+    if (*p != '\0' && *p != '/') return false;
+    return safe_var_has(sv, vn);
+}
+static void track_safe_assignment(const char *seg, const char *cwd, SafeVarSet *sv) {
+    if (!seg || !sv) return;
+    const char *p = skip_ws(seg);
+    if (!strncmp(p, "export ", 7) || !strncmp(p, "export\t", 7)) p = skip_ws(p + 7);
+    else if (!strncmp(p, "local ", 6) || !strncmp(p, "local\t", 6)) p = skip_ws(p + 6);
+    const char *eq = strchr(p, '=');
+    if (!eq || eq == p) return;
+    for (const char *c = p; c < eq; c++) if (*c == ' ' || *c == '\t') return;
+    size_t vlen = (size_t)(eq - p);
+    if (!is_valid_vname(p, vlen)) return;
+    char vn[64]; memcpy(vn, p, vlen); vn[vlen] = '\0';
+    const char *val = eq + 1;
+    while (*val == ' ' || *val == '\t') val++;
+    char rawv[1024]; snprintf(rawv, sizeof(rawv), "%s", val);
+    size_t rl = strlen(rawv);
+    while (rl > 0 && (rawv[rl-1] == ' ' || rawv[rl-1] == '\t' || rawv[rl-1] == '\r' || rawv[rl-1] == '\n')) rawv[--rl] = '\0';
+    if (rl >= 2 && ((rawv[0] == '"' && rawv[rl-1] == '"') || (rawv[0] == '\'' && rawv[rl-1] == '\''))) {
+        memmove(rawv, rawv + 1, rl - 2); rawv[rl - 2] = '\0';
+    }
+    bool is_safe = false;
+    if (strstr(rawv, "$(mktemp") || strstr(rawv, "`mktemp")) {
+        is_safe = true;
+    } else if (rawv[0] && !has_parent_trav(rawv)) {
+        const char *hm = getenv("HOME");
+        char roots[10][4096]; int nr = build_safe_rm_roots(cwd, roots);
+        char ex[4096], rp[4096]; expand_target(rawv, ex, sizeof(ex));
+        const char *chk = realpath(ex, rp) ? rp : ex;
+        if (is_agy_scratch_path(chk, hm)) is_safe = true;
+        else {
+            for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { is_safe = true; break; }
+        }
+    }
+    if (is_safe) safe_var_add(sv, vn);
+    else safe_var_remove(sv, vn);
+}
+
+static bool check_segment_guard(const char *seg, const char *cwd, const SafeVarSet *sv, const char **dec_out, char *rsn, size_t rcap) {
     char toks[32][512]; int nt = tokenize_seg(seg, toks, 32);
     if (nt <= 0) return false;
     const char *b0 = base_name(toks[0]);
@@ -1152,20 +1261,8 @@ static bool check_segment_guard(const char *seg, const char *cwd, const char **d
             } else if (nta < 32) targs[nta++] = toks[i];
         }
         if (hr && hf) {
-            const char *hm = getenv("HOME"), *td = getenv("TMPDIR");
-            char roots[10][4096]; int nr = 0;
-            snprintf(roots[nr++], 4096, "/tmp");
-            snprintf(roots[nr++], 4096, "/private/tmp");
-            if (td && *td && nr < 10) { snprintf(roots[nr++], 4096, "%s", td); char rp[4096]; if (realpath(td, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp); }
-            if (hm && *hm) {
-                if (nr < 10) snprintf(roots[nr++], 4096, "%s/tmp", hm);
-                if (nr < 10) snprintf(roots[nr++], 4096, "%s/scratch", hm);
-                if (nr < 10) snprintf(roots[nr++], 4096, "%s/.t3/scratch", hm);
-            }
-            if (cwd && *cwd && nr < 10) {
-                snprintf(roots[nr++], 4096, "%s", cwd);
-                char rp[4096]; if (realpath(cwd, rp) && nr < 10) snprintf(roots[nr++], 4096, "%s", rp);
-            }
+            const char *hm = getenv("HOME");
+            char roots[10][4096]; int nr = build_safe_rm_roots(cwd, roots);
             for (int i = 0; i < nta; i++) {
                 const char *rt = targs[i];
                 char norm[512]; snprintf(norm, sizeof(norm), "%s", rt);
@@ -1174,10 +1271,15 @@ static bool check_segment_guard(const char *seg, const char *cwd, const char **d
                     *dec_out = "deny"; snprintf(rsn, rcap, "cmd-guard: blocked rm -rf on critical path (%s)", rt); return true;
                 }
                 if (rt[0] == '/' || rt[0] == '~' || rt[0] == '$') {
-                    char ex[4096], rp[4096]; expand_target(rt, ex, sizeof(ex));
-                    const char *chk = realpath(ex, rp) ? rp : ex;
-                    bool safe = false;
-                    for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { safe = true; break; }
+                    bool safe = is_safe_var_ref(rt, sv);
+                    if (!safe) {
+                        char ex[4096], rp[4096]; expand_target(rt, ex, sizeof(ex));
+                        const char *chk = realpath(ex, rp) ? rp : ex;
+                        if (is_agy_scratch_path(chk, hm)) safe = true;
+                        else {
+                            for (int r = 0; r < nr; r++) if (path_under_root(chk, roots[r])) { safe = true; break; }
+                        }
+                    }
                     if (!safe) {
                         *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: rm -rf outside workspace/tmp (%s) requires confirmation", rt); return true;
                     }
@@ -1274,6 +1376,7 @@ static int cmd_shell_guard(void) {
     if (raw != sbuf) free(raw);
 
     const char *dec = NULL; char rsn[512] = "";
+    SafeVarSet sv; memset(&sv, 0, sizeof(sv));
     /* Split into segments by ; & | outside quotes */
     const char *p = cmd;
     while (*p) {
@@ -1290,7 +1393,8 @@ static int cmd_shell_guard(void) {
             p++;
         }
         seg[k] = '\0';
-        if (check_segment_guard(seg, cwd, &dec, rsn, sizeof(rsn))) {
+        track_safe_assignment(seg, cwd, &sv);
+        if (check_segment_guard(seg, cwd, &sv, &dec, rsn, sizeof(rsn))) {
             emit_cmd_dec(dec, cmd, rsn); return 0;
         }
     }
@@ -1929,10 +2033,12 @@ typedef struct { char path[4160]; long long mtime, sz; } LogF;
 static int cmp_logf(const void *a, const void *b) { long long d = ((const LogF*)b)->mtime - ((const LogF*)a)->mtime; return (d>0)-(d<0); }
 
 static int cmd_doctor(int argc, char **argv, const char *argv0) {
-    char ws[4096] = ""; bool clean_safe = false, aj = false, aa = false;
+    char ws[4096] = ""; bool clean_safe = false, skill_roi = false, aj = false, aa = false; int roi_days = 30;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--workspace") && i+1 < argc) snprintf(ws, sizeof(ws), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--clean-safe")) clean_safe = true;
+        else if (!strcmp(argv[i], "--skill-roi")) skill_roi = true;
+        else if (!strcmp(argv[i], "--days") && i+1 < argc) { int d = atoi(argv[++i]); if (d > 0) roi_days = d; }
         else if (!strcmp(argv[i], "--json")) aj = true;
         else if (!strcmp(argv[i], "--agent")) aa = true;
     }
@@ -2176,6 +2282,76 @@ static int cmd_doctor(int argc, char **argv, const char *argv0) {
     else if (stok > 5000) { char m[256]; snprintf(m, sizeof(m), "Skill frontmatter consumes ~%d tok/turn across %d skills.", stok, nsk); add_finding(findings, &nf, 128, "MEDIUM", "skills", m, "Disable unused plugins or archive low-frequency skills.", stok - 3000, 0, "REVIEW"); }
     if (heavy_cnt) { char m[256]; snprintf(m, sizeof(m), "%d skill(s) exceed 120 tok in description.", heavy_cnt); add_finding(findings, &nf, 128, "INFO", "skills", m, "Trim verbose SKILL.md descriptions.", heavy_sav, 0, "REVIEW"); }
     qsort(skills, (size_t)nsk, sizeof(SkillEnt), cmp_skill_tok);
+
+    if (skill_roi) {
+        int *used = calloc((size_t)(nsk > 0 ? nsk : 1), sizeof(int));
+        bool *hit = calloc((size_t)(nsk > 0 ? nsk : 1), sizeof(bool));
+        char (*needles)[128] = calloc((size_t)(nsk > 0 ? nsk : 1), 128);
+        for (int i = 0; i < nsk; i++) snprintf(needles[i], 128, "/%s/SKILL.md", skills[i].name);
+        int sess_scanned = 0;
+        time_t cutoff = time(NULL) - (time_t)roi_days * 86400;
+        char bdir[4160]; join_path(bdir, sizeof(bdir), gh, "antigravity-cli/brain");
+        DIR *bdp = opendir(bdir);
+        if (bdp) {
+            struct dirent *de;
+            while ((de = readdir(bdp))) {
+                if (de->d_name[0] == '.') continue;
+                char tp[4352]; snprintf(tp, sizeof(tp), "%s/%s/.system_generated/logs/transcript.jsonl", bdir, de->d_name);
+                struct stat st;
+                if (stat(tp, &st) != 0 || !S_ISREG(st.st_mode) || st.st_mtime < cutoff) continue;
+                FILE *f = fopen(tp, "r"); if (!f) continue;
+                sess_scanned++;
+                memset(hit, 0, (size_t)nsk * sizeof(bool));
+                char *ln = NULL; size_t lcap = 0; ssize_t nr;
+                while ((nr = getline(&ln, &lcap, f)) > 0) {
+                    (void)nr;
+                    if (!strstr(ln, "\"PLANNER_RESPONSE\"") || !strstr(ln, "SKILL.md") || (!strstr(ln, "\"read_file\"") && !strstr(ln, "\"view_file\""))) continue;
+                    for (int i = 0; i < nsk; i++) {
+                        if (hit[i]) continue;
+                        if (strstr(ln, needles[i]) || (skills[i].real[0] && strstr(ln, skills[i].real))) hit[i] = true;
+                    }
+                }
+                free(ln); fclose(f);
+                for (int i = 0; i < nsk; i++) if (hit[i]) used[i]++;
+            }
+            closedir(bdp);
+        }
+        int arch_cnt = 0, arch_tok = 0, trim_cnt = 0, trim_tok = 0;
+        for (int i = 0; i < nsk; i++) {
+            if (used[i] == 0 && skills[i].tok >= 100) { arch_cnt++; arch_tok += skills[i].tok; }
+            else if (used[i] > 0 && skills[i].tok > 120) { trim_cnt++; trim_tok += skills[i].tok - 80; }
+        }
+        if (aj || aa) {
+            printf("{\"days\":%d,\"sessions_scanned\":%d,\"summary\":{\"unique_skills\":%d,\"total_tokens\":%d,\"archive_candidate_count\":%d,\"archive_candidate_tokens\":%d,\"trim_candidate_count\":%d,\"trim_candidate_tokens\":%d},\"skills\":[",
+                   roi_days, sess_scanned, nsk, stok, arch_cnt, arch_tok, trim_cnt, trim_tok);
+            for (int i = 0; i < nsk; i++) {
+                const char *vd = (used[i] == 0 && skills[i].tok >= 100) ? "ARCHIVE_CANDIDATE"
+                               : (used[i] > 0 && skills[i].tok > 120) ? "TRIM_DESC"
+                               : (used[i] == 0) ? "LOW_FREQ" : "OK";
+                printf("%s{\"name\":\"", i ? "," : ""); fprint_jstr(stdout, skills[i].name, 96);
+                printf("\",\"tokens\":%d,\"sessions_used\":%d,\"verdict\":\"%s\",\"source\":\"%s\",\"path\":\"", skills[i].tok, used[i], vd, skills[i].src);
+                fprint_jstr(stdout, skills[i].real, 512);
+                fputs("\"}", stdout);
+            }
+            puts("]}");
+        } else {
+            printf("AGY Tune Skill ROI Matrix (last %dd, %d sessions scanned)\n"
+                   "========================================================================\n"
+                   "Total: %d skills (~%d tok/turn) | Archive candidates (0 use, >=100 tok): %d (~%d tok) | Trim desc (>120 tok): %d (~%d tok savable)\n\n"
+                   "%-26s %6s %7s %-18s %s\n",
+                   roi_days, sess_scanned, nsk, stok, arch_cnt, arch_tok, trim_cnt, trim_tok,
+                   "SKILL", "TOKENS", "SESS_30D", "VERDICT", "SOURCE");
+            for (int i = 0; i < nsk; i++) {
+                const char *vd = (used[i] == 0 && skills[i].tok >= 100) ? "ARCHIVE_CANDIDATE"
+                               : (used[i] > 0 && skills[i].tok > 120) ? "TRIM_DESC"
+                               : (used[i] == 0) ? "LOW_FREQ" : "OK";
+                printf("%-26.26s %6d %7d %-18s %s\n", skills[i].name, skills[i].tok, used[i], vd, skills[i].src);
+            }
+        }
+        free(used); free(hit); free(needles);
+        free(seen_dirs); free(skills); free(dups);
+        return 0;
+    }
 
     /* 5. Check hooks (wildcards, ask fallback, overlapping PreToolUse matchers, native freshness) */
     int hook_ms = 0;

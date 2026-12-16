@@ -446,5 +446,80 @@ class NativeDiagnosticsTests(unittest.TestCase):
             self.assertEqual(blocked["decision"], "deny")
             self.assertIn("subagent", blocked["reason"].lower())
 
+    def test_cmd_guard_safe_mktemp_and_scratch_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            sdir = Path(td) / "state"
+            hm = Path.home()
+            env = {"AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+
+            # 1. mktemp -d variable + rm -rf "$EXTRA_ROOT" -> allow
+            c_mk = 'EXTRA_ROOT=$(mktemp -d)\necho hi > "$EXTRA_ROOT/a"\nrm -rf "$EXTRA_ROOT"'
+            r1 = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": c_mk}}}), env_extra=env)
+            self.assertEqual(r1["decision"], "allow")
+
+            # 2. brain/<cid>/scratch variable + rm -rf "$SCRATCH/sub" -> allow
+            c_sc = f'SCRATCH="{hm}/.gemini/antigravity-cli/brain/11e949fd-0000/scratch"\nrm -rf "$SCRATCH/tmp_out"'
+            r2 = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": c_sc}}}), env_extra=env)
+            self.assertEqual(r2["decision"], "allow")
+
+            # 3. Reassigned to unsafe path -> MUST still force_ask
+            c_re = 'EXTRA_ROOT=$(mktemp -d)\nEXTRA_ROOT=/etc/evil\nrm -rf "$EXTRA_ROOT"'
+            r3 = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": c_re}}}), env_extra=env)
+            self.assertEqual(r3["decision"], "force_ask")
+
+            # 4. Parent traversal inside safe var -> MUST still force_ask
+            c_tr = 'EXTRA_ROOT=$(mktemp -d)\nrm -rf "$EXTRA_ROOT/../../etc"'
+            r4 = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": c_tr}}}), env_extra=env)
+            self.assertEqual(r4["decision"], "force_ask")
+
+            # 5. Unbound variable -> MUST still force_ask
+            c_un = 'rm -rf "$UNKNOWN_DIR"'
+            r5 = call_json([str(BIN), "cmd-guard"], payload=json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": c_un}}}), env_extra=env)
+            self.assertEqual(r5["decision"], "force_ask")
+
+    def test_doctor_skill_roi_2d_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ghome = root / ".gemini"
+            ahome = root / ".agents"
+            ws = root / "ws"
+            sdir = root / "state"
+            ws.mkdir()
+
+            # Create 3 skills: heavy-unused (ARCHIVE_CANDIDATE), heavy-used (TRIM_DESC), light-used (OK)
+            for nm, desc in (
+                ("heavy-unused", "x " * 260),
+                ("heavy-used", "y " * 260),
+                ("light-used", "short helper"),
+            ):
+                sd = ahome / "skills" / nm
+                sd.mkdir(parents=True)
+                (sd / "SKILL.md").write_text(f"---\nname: {nm}\ndescription: {desc}\n---\n# {nm}\n")
+
+            # Create 2 recent transcripts referencing heavy-used (2 sessions) and light-used (1 session)
+            for cid, refs in (("c-1", ["heavy-used", "light-used"]), ("c-2", ["heavy-used"])):
+                ld = ghome / "antigravity-cli/brain" / cid / ".system_generated/logs"
+                ld.mkdir(parents=True)
+                lines = [
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": str(ahome / "skills" / r / "SKILL.md")}}]})
+                    for r in refs
+                ]
+                (ld / "transcript.jsonl").write_text("\n".join(lines) + "\n")
+
+            env = {"AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(ahome), "AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+            out = call_json([str(BIN), "doctor", "--workspace", str(ws), "--skill-roi", "--days", "30", "--json"], env_extra=env)
+            self.assertEqual(out["days"], 30)
+            self.assertEqual(out["sessions_scanned"], 2)
+            by_name = {s["name"]: s for s in out["skills"]}
+            self.assertEqual(by_name["heavy-unused"]["sessions_used"], 0)
+            self.assertEqual(by_name["heavy-unused"]["verdict"], "ARCHIVE_CANDIDATE")
+            self.assertEqual(by_name["heavy-used"]["sessions_used"], 2)
+            self.assertEqual(by_name["heavy-used"]["verdict"], "TRIM_DESC")
+            self.assertEqual(by_name["light-used"]["sessions_used"], 1)
+            self.assertEqual(by_name["light-used"]["verdict"], "OK")
+            self.assertGreater(out["summary"]["archive_candidate_tokens"], 100)
+
 if __name__ == "__main__":
     unittest.main()
