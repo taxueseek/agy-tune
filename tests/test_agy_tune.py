@@ -10,7 +10,14 @@ FALLBACK = SCRIPTS / "fallback.py"
 
 def call_json(cmd: list[str], payload: str = "", env_extra: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
-    for k in ("AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC", "AGY_CMD_GUARD_DISABLE", "AGY_SSD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_AUTO_COMPACT_DISABLE", "AGY_POST_COMPACT_DISABLE", "AGY_COMPACT_IMMEDIATE_TOKENS", "AGY_COMPACT_DELAY_SEC"):
+    for k in (
+        "AGY_CONTEXT_GUARD_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_BYTES", "AGY_CONTEXT_GUARD_MODE", "AGY_CONTEXT_GUARD_DEDUP_SEC",
+        "AGY_CMD_GUARD_DISABLE", "AGY_SSD_GUARD_DISABLE", "AGY_AUTO_COMPACT", "AGY_AUTO_COMPACT_DISABLE",
+        "AGY_POST_COMPACT_DISABLE", "AGY_COMPACT_IMMEDIATE_TOKENS", "AGY_COMPACT_DELAY_SEC",
+        "AGY_TUNE_READ_MAX_LINES", "AGY_TUNE_READ_MAX_BYTES", "AGY_TUNE_READ_MODE", "AGY_TUNE_DEDUP_SEC",
+        "AGY_TUNE_CMD_GUARD", "AGY_TUNE_SSD_GUARD", "AGY_TUNE_SNAPSHOT", "AGY_TUNE_POST_COMPACT",
+        "AGY_TUNE_AUTO_COMPACT", "AGY_TUNE_COMPACT_TOKENS", "AGY_TUNE_COMPACT_DELAY_SEC",
+    ):
         env.pop(k, None)
     if env_extra: env.update(env_extra)
     p = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, check=True, env=env)
@@ -24,7 +31,7 @@ class GuardAndHookTests(unittest.TestCase):
         cls.small = cls.tmp / "small.py"; cls.small.write_text("\n".join(f"line {i}" for i in range(1, 101)) + "\n")
         cls.large = cls.tmp / "large.py"; cls.large.write_text("\n".join(f"line {i}" for i in range(1, 501)) + "\n")
         cls.minified = cls.tmp / "bundle.min.json"; cls.minified.write_text('{"data":"' + ("x" * 45000) + '"}')
-        cls.cjk = cls.tmp / "中文 路径.md"; cls.cjk.write_text("\n".join(f"第{i}行" for i in range(1, 301)) + "\n")
+        cls.cjk = cls.tmp / "中文 路径.md"; cls.cjk.write_text("\n".join(f"第{i}行" for i in range(1, 341)) + "\n")
         cls.image = cls.tmp / "pic.png"; cls.image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 50000)
         cls.guard_targets = [("c-binary", [str(BIN), "guard"]), ("fallback", [sys.executable, str(FALLBACK), "guard"])]
         cls.cmd_targets = [("c-binary", [str(BIN), "cmd-guard"]), ("fallback", [sys.executable, str(FALLBACK), "cmd-guard"])]
@@ -45,7 +52,8 @@ class GuardAndHookTests(unittest.TestCase):
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.small)}}}, "allow")
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}}, "allow", expect_overwrite=True)
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}}, "deny", {"AGY_CONTEXT_GUARD_MODE": "deny"})
-        self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 400}}}, "allow", expect_overwrite=True)
+        self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 350}}}, "allow")
+        self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.large), "StartLine": 1, "EndLine": 450}}}, "allow", expect_overwrite=True)
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.small), "StartLine": 50, "EndLine": 10}}}, "deny")
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.minified)}}}, "deny")
         self.assertGuards({"toolCall": {"name": "read_file", "args": {"Path": str(self.image)}}}, "allow")
@@ -94,13 +102,14 @@ class GuardAndHookTests(unittest.TestCase):
             (ws / "package.json").write_text('{"scripts":{"test":"echo ok"}}')
             (ws / "Makefile").write_text("all:\n")
             payload = json.dumps({"workspacePaths": [str(ws)]})
+            iso_env = {"AGY_HOME": str(Path(td) / "empty_gh")}
             for cmd in ([str(BIN), "session-start"], [sys.executable, str(FALLBACK), "session-start"]):
-                out = call_json(cmd, payload)
+                out = call_json(cmd, payload, iso_env)
                 self.assertNotIn("systemMessage", out, "Top-level systemMessage breaks Antigravity protojson!")
                 msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
                 self.assertIn("[agy-tune snapshot] project=demo_proj", msg)
-            native_out = call_json([str(BIN), "session-start"], payload)
-            self.assertIn("manifests: npm: test | Makefile", native_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+            native_out = call_json([str(BIN), "session-start"], payload, iso_env)
+            self.assertIn("manifests: npm: test | Makefile(all)", native_out["injectSteps"][0]["systemMessage"]["systemMessage"])
 
     def test_read_guard_byte_budget_clamps_to_fit(self) -> None:
         dense = self.tmp / "dense.txt"
@@ -113,7 +122,7 @@ class GuardAndHookTests(unittest.TestCase):
                 end = res["overwrite"]["EndLine"]
                 self.assertLess(end, 200); self.assertGreater(end, 100)
                 lines = dense.read_bytes().splitlines(keepends=True)
-                self.assertLessEqual(sum(len(x) for x in lines[:end]), 9011)
+                self.assertLessEqual(sum(len(x) for x in lines[:end]), 12288)
             with tempfile.TemporaryDirectory() as sdir:
                 p = json.dumps({"conversationId": "dense32", "toolCall": {"name": "read_file", "args": {"Path": str(dense)}}})
                 res = call_json(cmd, p, {"AGY_CONTEXT_GUARD_DATA_DIR": sdir, "AGY_CONTEXT_GUARD_MAX_BYTES": "32768"})
@@ -125,10 +134,10 @@ class GuardAndHookTests(unittest.TestCase):
             scripts = {f"script_{i}_" + "x" * 55: "echo hi" for i in range(10)}
             (ws / "package.json").write_text(json.dumps({"name": "probe", "scripts": scripts}))
             (ws / "Cargo.toml").write_text("[package]\nname='p'\n")
-            out = call_json([str(BIN), "session-start"], json.dumps({"cwd": str(ws), "workspacePaths": [str(ws)]}))
+            out = call_json([str(BIN), "session-start"], json.dumps({"cwd": str(ws), "workspacePaths": [str(ws)]}), {"AGY_HOME": str(root / "empty_gh")})
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("[agy-tune snapshot]", msg)
-            self.assertLessEqual(len(msg.encode("utf-8")), 800)
+            self.assertLessEqual(len(msg.encode("utf-8")), 1024)
 
             deep = ws
             for i in range(6): deep = deep / ("d" * 40 + str(i))
@@ -332,12 +341,13 @@ class NativeDiagnosticsTests(unittest.TestCase):
             out2 = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "auto_compact.py"), "--gemini-dir", str(gh), "--dry-run", "--json"], capture_output=True, text=True, check=True, env=env).stdout)
             self.assertEqual(out2["candidates"], [])
 
-    def test_doctor_and_ssd_audit_task_logs_and_codex_sqlite(self) -> None:
+    def test_doctor_storage_and_clean_safe_stale_task_logs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td); ghome = root / ".gemini"; ahome = root / ".agents"; codex = root / ".codex"; ws = root / "ws"; sdir = root / "state"
-            ws.mkdir(); codex.mkdir()
+            root = Path(td); ghome = root / ".gemini"; ahome = root / ".agents"; ws = root / "ws"; sdir = root / "state"
+            ws.mkdir()
             tdir = ghome / "antigravity-cli/brain/conv-1/.system_generated/tasks"
             tdir.mkdir(parents=True)
+            (ghome / "antigravity-cli/conversation_summaries.db").write_bytes(b"X" * (2 * 1024 * 1024))
             old_big = tdir / "task-1.log"
             active_big = tdir / "task-2.log"
             small_log = tdir / "task-3.log"
@@ -347,57 +357,34 @@ class NativeDiagnosticsTests(unittest.TestCase):
             old_ts = time.time() - (10 * 86400)
             os.utime(old_big, (old_ts, old_ts))
 
-            # Build simulated Codex logs_2.sqlite with high cumulative seq
-            cdb = codex / "logs_2.sqlite"
-            con = sqlite3.connect(cdb)
-            con.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT)")
-            con.execute("INSERT INTO logs (id, msg) VALUES (150000000, 'x')")
-            con.execute("DELETE FROM logs")
-            con.commit(); con.close()
-
-            env = {"AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(ahome), "AGY_CONTEXT_GUARD_DATA_DIR": str(sdir)}
+            env = {"AGY_HOME": str(ghome), "AGY_AGENTS_HOME": str(ahome), "AGY_TUNE_DATA_DIR": str(sdir)}
             doc = call_json([str(BIN), "doctor", "--workspace", str(ws), "--json"], env_extra=env)
             self.assertEqual(doc["state"]["task_log_files"], 3)
             self.assertEqual(doc["state"]["large_task_logs"], 2)
+            self.assertEqual(doc["state"]["stale_large_task_logs_7d"], 1)
             self.assertEqual(doc["state"]["max_task_log_bytes"], 12 * 1024 * 1024)
+            self.assertEqual(doc["state"]["conversation_db_bytes"], 2 * 1024 * 1024)
             self.assertTrue(any("task-*.log" in f["message"] for f in doc["findings"]))
 
-            # ssd_audit.py JSON scan
-            audit = json.loads(subprocess.run(
-                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--codex-dir", str(codex), "--skip-smart", "--skip-procs", "--json"],
-                capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(audit["agy_task_logs"]["count"], 3)
-            self.assertEqual(len(audit["agy_task_logs"]["large_logs"]), 2)
-            self.assertEqual(len(audit["agy_task_logs"]["active_large_logs"]), 1)
-            self.assertEqual(audit["codex_sqlite"]["risk"], "HIGH")
-            self.assertEqual(audit["codex_sqlite"]["cumulative_seq"], 150000000)
-            sev_by_cat = {f["category"]: f["severity"] for f in audit["findings"]}
-            self.assertEqual(sev_by_cat.get("agy-task-log"), "HIGH")
-            self.assertEqual(sev_by_cat.get("codex-sqlite"), "HIGH")
+            # Native C --storage report
+            st_rep = call_json([str(BIN), "doctor", "--storage", "--json"], env_extra=env)
+            self.assertEqual(st_rep["task_log_files"], 3)
+            self.assertEqual(st_rep["stale_large_task_logs_7d"], 1)
+            self.assertEqual(st_rep["conversation_db_bytes"], 2 * 1024 * 1024)
 
-            # --clean-stale-logs dry-run keeps all files; --apply removes ONLY old_big
-            dry = json.loads(subprocess.run(
-                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--clean-stale-logs", "--days", "7", "--min-mb", "10", "--json"],
-                capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual([c["path"] for c in dry["candidates"]], [str(old_big)])
-            self.assertEqual(dry["removed_count"], 0)
-            self.assertTrue(old_big.exists())
-
-            applied = json.loads(subprocess.run(
-                [sys.executable, str(SCRIPTS / "ssd_audit.py"), "--gemini-dir", str(ghome), "--clean-stale-logs", "--days", "7", "--min-mb", "10", "--apply", "--json"],
-                capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(applied["removed_count"], 1)
+            # --clean-safe removes ONLY stale >7d >=10MB task log, keeping active_big & small_log
+            cleaned = call_json([str(BIN), "doctor", "--clean-safe", "--json"], env_extra=env)
+            self.assertEqual(cleaned["removed_stale_task_logs"], 1)
             self.assertFalse(old_big.exists())
             self.assertTrue(active_big.exists())
             self.assertTrue(small_log.exists())
 
     def test_manifests_and_hooks_integrity(self) -> None:
         pkg = json.loads((ROOT / "package.json").read_text())
-        for req in ("scripts/context_guard.c", "scripts/fallback.py", "scripts/auto_compact.py", "scripts/bench.py", "scripts/ssd_audit.py", "hooks.json"):
+        for req in ("src/", "scripts/fallback.py", "scripts/auto_compact.py", "scripts/bench.py", "hooks.json"):
             self.assertIn(req, pkg["files"])
+        self.assertFalse((ROOT / "skills/agy-tune/scripts/run.py").exists())
+        self.assertFalse((ROOT / "scripts/ssd_audit.py").exists())
         hooks = json.loads((ROOT / "hooks.json").read_text())
         self.assertIn("agy-tune", hooks)
         self.assertFalse(hooks["agy-tune-auto-compact"]["enabled"])
@@ -412,7 +399,7 @@ class NativeDiagnosticsTests(unittest.TestCase):
             (ws / "src" / "app.c").write_text("int main(){}\n")
             (ws / "docs").mkdir()
             (ws / "README.md").write_text("# proj\n")
-            out = call_json([str(BIN), "session-start"], payload=json.dumps({"workspacePaths": [str(ws)]}))
+            out = call_json([str(BIN), "session-start"], payload=json.dumps({"workspacePaths": [str(ws)]}), env_extra={"AGY_HOME": str(Path(td) / "empty_gh")})
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("src/", msg)
             self.assertIn("docs/", msg)
@@ -645,6 +632,106 @@ class NativeDiagnosticsTests(unittest.TestCase):
         wide = bench.evaluate_interleaved(100.0, 110.0, 100.0, min_gain_pct=-20.0, max_regress_pct=20.0)
         self.assertEqual(wide["verdict"], "reject")
         self.assertIn("did not beat", wide["reason"])
+
+    def test_v16_tiered_read_budget_and_unified_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); sdir = root / "state"
+            f = root / "medium.py"
+            # 350 lines (~14 KB): unbounded (>300L / >12KB) must clamp, ranged 1..350 (<=400L / <=18KB) must allow without clamp
+            f.write_text("".join(f"val_{i:03d} = '" + ("a" * 30) + "'\n" for i in range(1, 351)))
+            env = {"AGY_TUNE_DATA_DIR": str(sdir)}
+            r_ranged = call_json([str(BIN), "guard"], json.dumps({"conversationId": "t1", "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 350}}}), env)
+            self.assertEqual(r_ranged["decision"], "allow")
+            self.assertNotIn("overwrite", r_ranged, "Targeted ranged read <=400L/18KB should not force an extra TTFT turn")
+            r_unb = call_json([str(BIN), "guard"], json.dumps({"conversationId": "t2", "toolCall": {"name": "read_file", "args": {"Path": str(f)}}}), env)
+            self.assertEqual(r_unb["decision"], "allow")
+            self.assertIn("overwrite", r_unb)
+            # Unified env var override + deprecation reporting in status
+            r_deny = call_json([str(BIN), "guard"], json.dumps({"conversationId": "t3", "toolCall": {"name": "read_file", "args": {"Path": str(f)}}}), {**env, "AGY_TUNE_READ_MODE": "deny"})
+            self.assertEqual(r_deny["decision"], "deny")
+            self.assertIn("AGY_TUNE_READ_MAX_LINES", r_deny["reason"])
+            st = call_json([str(BIN), "status", "--json"], env_extra={**env, "AGY_CONTEXT_GUARD_MAX_LINES": "200"})
+            self.assertIn("AGY_CONTEXT_GUARD_MAX_LINES->AGY_TUNE_READ_MAX_LINES", st["config"]["deprecated_envs"])
+
+    def test_v16_session_start_commits_makefile_utf8_and_agy_fast_yield(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); ws = root / "demo"; gh = root / ".gemini"
+            (ws / ".git/logs").mkdir(parents=True)
+            (ws / ".git/HEAD").write_text("ref: refs/heads/feat/v16\n")
+            (ws / ".git/logs/HEAD").write_text(
+                "0000000 1111111dev a <b> 1 +0800\tcommit (initial): init repo\n"
+                "1111111 2222222dev a <b> 2 +0800\tcommit: add modular src\n"
+                "2222222 3333333dev a <b> 3 +0800\tcommit: tune tiered budget\n"
+            )
+            (ws / "Makefile").write_text(".PHONY: build test\nbuild:\n\techo b\ntest:\n\techo t\n")
+            for i in range(25):
+                (ws / f"中文测试目录_{i:02d}_超长名称验证截断完整性").mkdir()
+            payload = json.dumps({"workspacePaths": [str(ws)]})
+            # Without agy-fast: emits rich snapshot with commits, Makefile targets, valid UTF-8
+            out = call_json([str(BIN), "session-start"], payload, {"AGY_TUNE_HOME": str(gh)})
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("git: feat/v16", msg)
+            self.assertIn("3333333 tune tiered budget", msg)
+            self.assertIn("Makefile(build,test)", msg)
+            msg.encode("utf-8").decode("utf-8")  # strictly valid UTF-8, no split CJK bytes
+
+            # With agy-fast enabled: auto-yields {} unless AGY_TUNE_SNAPSHOT=force
+            (gh / "config/plugins/agy-fast").mkdir(parents=True)
+            (gh / "config/plugins/agy-fast/plugin.json").write_text('{"name":"agy-fast"}\n')
+            (gh / "config/config.json").write_text('{"plugins":{"agy-fast":{"enabled":true}}}\n')
+            self.assertEqual(call_json([str(BIN), "session-start"], payload, {"AGY_TUNE_HOME": str(gh)}), {})
+            forced = call_json([str(BIN), "session-start"], payload, {"AGY_TUNE_HOME": str(gh), "AGY_TUNE_SNAPSHOT": "force"})
+            self.assertIn("[agy-tune snapshot]", forced["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_v16_doctor_stale_disabled_mcp_and_coexistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gh = root / ".gemini"; ah = root / ".agents"; ws = root / "ws"; sdir = root / "state"
+            ws.mkdir()
+            (gh / "config/plugins/agy-fast/rules").mkdir(parents=True)
+            (gh / "config/plugins/agy-fast/plugin.json").write_text('{"name":"agy-fast"}\n')
+            (gh / "config/plugins/agy-fast/hooks.json").write_text('{"af":{"SessionStart":[{"type":"command","command":"true"}]}}\n')
+            (gh / "config/plugins/agy-fast/rules/AGENTS.md").write_text("word " * 1800)
+            (gh / "config/plugins/nanolize").mkdir(parents=True)
+            (gh / "config/config.json").write_text(json.dumps({"plugins": {"agy-fast": {"enabled": True}, "nanolize": {"enabled": False}}}))
+            stale = gh / "antigravity-cli/mcp/nanolize_nanolize"
+            stale.mkdir(parents=True)
+            (stale / "tool1.json").write_bytes(b"Z" * 2048)
+            (stale / "tool2.json").write_bytes(b"Z" * 1024)
+            env = {"AGY_TUNE_HOME": str(gh), "AGY_AGENTS_HOME": str(ah), "AGY_TUNE_DATA_DIR": str(sdir)}
+            doc = call_json([str(BIN), "doctor", "--workspace", str(ws), "--json"], env_extra=env)
+            self.assertTrue(doc["coexistence"]["agy_fast_enabled"])
+            self.assertEqual(len(doc["stale_disabled_mcp"]), 1)
+            self.assertEqual(doc["stale_disabled_mcp"][0]["server_dir"], "nanolize_nanolize")
+            self.assertEqual(doc["stale_disabled_mcp"][0]["files"], 2)
+            self.assertEqual(doc["stale_disabled_mcp"][0]["bytes"], 3072)
+            self.assertTrue(any("--rules-profile compact" in f["fix"] for f in doc["findings"]))
+
+    def test_v16_audit_latency_and_turn_attribution_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gh = root / ".gemini"; sd = root / "state"
+            ld = gh / "antigravity-cli/brain/lat1/.system_generated/logs"; ld.mkdir(parents=True)
+            rows = [
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:00:00Z", "input_tokens": 5000, "cache_read_tokens": 45000,
+                 "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg -n foo src/"}}]},
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:00:10Z", "input_tokens": 5000, "cache_read_tokens": 45000,
+                 "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git status --short"}}]},
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:00:20Z", "input_tokens": 5000, "cache_read_tokens": 45000,
+                 "tool_calls": [{"name": "update_steps", "args": {}}]},
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:02:30Z", "input_tokens": 45000, "cache_read_tokens": 5000,
+                 "tool_calls": [{"name": "run_command", "args": {"CommandLine": "npm test"}}, {"name": "edit_file", "args": {"Path": "/tmp/a.py"}}]},
+            ]
+            (ld / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+            env = {"AGY_TUNE_HOME": str(gh), "AGY_TUNE_DATA_DIR": str(sd)}
+            a = call_json([str(BIN), "audit", "--since", "2026-12-01", "--json"], env_extra=env)
+            ll = a["latency_ledger"]
+            self.assertEqual(ll["tool_turns"], 4)
+            self.assertEqual(ll["single_tool_turns"], 3)
+            self.assertAlmostEqual(ll["single_tool_turn_pct"], 75.0, places=1)
+            self.assertEqual(ll["consecutive_same_tool_turns"], 1)
+            self.assertEqual(ll["readonly_cmds"], 2)
+            self.assertEqual(ll["solo_ui_turns"], 1)
+            self.assertEqual(ll["cache_drops_gap"], 1)
+            self.assertEqual(ll["cache_drops_other"], 0)
 
 if __name__ == "__main__":
     unittest.main()

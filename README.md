@@ -8,12 +8,13 @@
 
 ---
 
-## Hardening (post-v1.5.0)
+## What's New in v1.6.0
 
-- **Memory-safety fixes**: bounded string accumulation in `session-start` and `post-compact` (fixes ASan-reproduced stack overflows with long script names or long file paths), with ASan/UBSan regression tests in the pre-commit gate.
-- **npm dispatch fix**: `npx -y agy-tune doctor|audit|check|ledger` now falls back to the installed plugin binary instead of the minimal Python fallback; `npm pack` smoke verifies the tarball flow.
-- **Tighter `cmd-guard`**: blocks recursive `rm` on workspace/parent/critical paths (also with `sudo`, `sh -c`, `$()` and backticks), remote download piped to a shell, additional credential files, all `git push`/tag creation, and agy-tune self-disable.
-- **8.8 KiB byte-fit read budget**: default `read_file` byte cap lowered from 32 KB to 9,011 B to stay below Antigravity's spill cliff, and clamping trims `EndLine` to fit the byte budget instead of denying dense 200-line slices.
+- **First-Principles Tiered Read Budget**: Separates unbounded blind reads (`300L / 12 KiB`, auto-clamping to `<=200L`) from targeted ranged reads (`400L / 18 KiB`), preventing unnecessary extra ~6–8s TTFT round-trips on located mid-sized files.
+- **Modular C99 Core (`src/`) & Occam Pruning**: Splits the 2,868-line monolith into 8 self-evident C99 modules (`src/common.c`, `guard_read.c`, `guard_cmd.c`, `session.c`, `diag_doctor.c`, `diag_audit.c`, `ledger.c`, `main.c`) compiling to a single ~166 KB zero-dependency binary; removes redundant `run.py`, `bin/context-guard`, and `ssd_audit.py` (-45% non-C scripts).
+- **Rich Zero-Fork `SessionStart` & `agy-fast` Coexistence**: Reads `.git/logs/HEAD` (last 3 commits) and top-level `Makefile` targets in ~2.4 ms with UTF-8 safe truncation, and auto-yields when `agy-fast` is enabled (`-99.7%` duplicate startup bytes; override via `AGY_TUNE_SNAPSHOT=force`).
+- **Dual-Ledger `audit` & Full-Stack `doctor`**: `audit` adds Latency & Turn Attribution (`single_tool_turn_pct`, `consecutive_same_tool_turns`, `readonly_shell_pct`, `solo_ui_turns`, cache drop causes); `doctor` adds CLI/Desktop stale disabled MCP cache scanning, coexistence checks, native `--storage`, and stale `>7d >=10MB` `task-*.log` cleanup in `--clean-safe`.
+- **Self-Evident `AGY_TUNE_*` Config**: Converges env vars under `AGY_TUNE_*` (legacy `AGY_CONTEXT_GUARD_*` aliases preserved and surfaced in `status`), with self-explanatory guard messages including trigger limits and override keys.
 
 ---
 

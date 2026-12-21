@@ -13,17 +13,20 @@ if ! command -v "$CC_BIN" >/dev/null 2>&1; then
   fi
 fi
 if [ -n "$CC_BIN" ]; then
-  if [ ! -x ./bin/agy-tune ] || [ ./scripts/context_guard.c -nt ./bin/agy-tune ]; then
-    sh ./scripts/build-native.sh
+  NEED_BUILD=0
+  [ ! -x ./bin/agy-tune ] && NEED_BUILD=1
+  if [ "$NEED_BUILD" -eq 0 ]; then
+    for sf in ./src/*.c ./src/*.h; do
+      [ "$sf" -nt ./bin/agy-tune ] && NEED_BUILD=1 && break
+    done
   fi
+  [ "$NEED_BUILD" -eq 1 ] && sh ./scripts/build-native.sh
 fi
 
 python3 -m py_compile \
   scripts/fallback.py \
   scripts/auto_compact.py \
   scripts/bench.py \
-  scripts/ssd_audit.py \
-  skills/agy-tune/scripts/run.py \
   tests/test_agy_tune.py
 
 if command -v node >/dev/null 2>&1; then
@@ -37,7 +40,7 @@ SAN_BIN="$ROOT_DIR/bin/agy-tune-san"
 trap 'rm -f "$SAN_BIN"; rm -rf "$SAN_BIN.dSYM" "$TMP_DIR"' EXIT
 
 # ASan + UBSan pass over the full unit suite (catches buffer overflows in hooks).
-if [ -n "$CC_BIN" ] && "$CC_BIN" -O1 -g -std=c99 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer scripts/context_guard.c -o "$SAN_BIN" 2>/dev/null; then
+if [ -n "$CC_BIN" ] && "$CC_BIN" -O1 -g -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer src/*.c -o "$SAN_BIN" 2>/dev/null; then
   AGY_TUNE_BIN="$SAN_BIN" ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 -m unittest tests/test_agy_tune.py -q
 else
   echo "agy-tune pre-commit: sanitizer build unavailable; skipped" >&2
@@ -54,7 +57,7 @@ if command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
   TGZ=$(npm pack --silent --pack-destination "$PACK_DIR" | tail -n 1)
   tar -xzf "$PACK_DIR/$TGZ" -C "$PACK_DIR"
   PATH="$TMP_DIR/stub:$PATH" AGY_HOME="$PACK_HOME" node "$PACK_DIR/package/scripts/cli.js" install >/dev/null
-  PATH="$TMP_DIR/stub:$PATH" AGY_HOME="$PACK_HOME" AGY_CONTEXT_GUARD_DATA_DIR="$TMP_DIR/state" node "$PACK_DIR/package/scripts/cli.js" check --workspace "$TMP_DIR/ws" --since 1d --agent >/dev/null
+  PATH="$TMP_DIR/stub:$PATH" AGY_HOME="$PACK_HOME" AGY_TUNE_DATA_DIR="$TMP_DIR/state" node "$PACK_DIR/package/scripts/cli.js" check --workspace "$TMP_DIR/ws" --since 1d --agent >/dev/null
 fi
 
 sh ./scripts/smoke.sh

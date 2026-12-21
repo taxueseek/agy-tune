@@ -4,9 +4,11 @@ from __future__ import annotations
 import json, os, re, shlex, sys, tempfile, time
 from pathlib import Path
 
-DEF_MAX_LINES = 250
+DEF_UNBOUNDED_MAX_LINES = 300
+DEF_UNBOUNDED_MAX_BYTES = 12288
+DEF_RANGED_MAX_LINES = 400
+DEF_RANGED_MAX_BYTES = 18432
 DEF_CLAMP_LINES = 200
-DEF_MAX_BYTES = 9011
 BIN_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"}
 CAT_RM = {"/","/*","~","~/","$HOME","${HOME}","/home","/etc","/usr","/var","/boot","/root","/System","/Applications","/Library"}
 SECRET_CMD_RE = re.compile(r"^(?:cat|head|tail|less|more|nl|bat|sed|awk|strings)\b")
@@ -24,20 +26,25 @@ ASK_RES = [
     (re.compile(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", re.I), "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation"),
 ]
 
+def _env2(primary: str, legacy: str | None = None) -> str:
+    if primary and (v := os.environ.get(primary, "").strip()): return v
+    if legacy and (v := os.environ.get(legacy, "").strip()): return v
+    return ""
+
 def _app_dir(gh: Path) -> str:
-    app = os.environ.get("AGY_APP_DATA_DIR", "").strip()
+    app = _env2("AGY_TUNE_APP_DATA_DIR", "AGY_APP_DATA_DIR")
     if app: return app
     if (gh / "antigravity-cli").is_dir(): return "antigravity-cli"
     if (gh / "antigravity").is_dir(): return "antigravity"
     return "antigravity-cli"
 
 def state_dir(create: bool = False) -> Path:
-    for k in ("AGY_CONTEXT_GUARD_DATA_DIR", "PLUGIN_DATA"):
+    for k in ("AGY_TUNE_DATA_DIR", "AGY_CONTEXT_GUARD_DATA_DIR", "PLUGIN_DATA"):
         if v := os.environ.get(k, "").strip():
             p = Path(v).expanduser()
             if create: p.mkdir(parents=True, exist_ok=True)
             return p
-    gh = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini")).expanduser()
+    gh = Path(_env2("AGY_TUNE_HOME", "AGY_HOME") or (Path.home() / ".gemini")).expanduser()
     inst = gh / _app_dir(gh) / "plugin_data" / "agy-tune"
     p = inst if (inst.is_dir() or inst.parent.is_dir()) else Path(tempfile.gettempdir()) / f"agy-tune-data-{os.getuid()}"
     if create: p.mkdir(parents=True, exist_ok=True)
@@ -51,9 +58,11 @@ def _read_json_stdin() -> dict:
     except Exception:
         return {}
 
-def _eint(k: str, d: int, mn: int = 0) -> int:
+def _eint2(primary: str, legacy: str, d: int, mn: int = 0) -> int:
+    raw = _env2(primary, legacy)
+    if not raw: return d
     try:
-        v = int(os.environ.get(k, "").strip())
+        v = int(raw)
         return v if v >= mn else d
     except ValueError:
         return d
@@ -101,11 +110,13 @@ def cmd_guard() -> int:
     path = str(args.get("Path") or args.get("path") or "").strip() if isinstance(args, dict) else ""
     if tname != "read_file" or not path or not os.path.isfile(path) or os.path.splitext(path)[1].lower() in BIN_EXTS:
         print('{"decision":"allow"}'); return 0
-    ml = _eint("AGY_CONTEXT_GUARD_MAX_LINES", DEF_MAX_LINES, 1)
-    mb = _eint("AGY_CONTEXT_GUARD_MAX_BYTES", DEF_MAX_BYTES, 1)
-    clamp = os.environ.get("AGY_CONTEXT_GUARD_MODE", "clamp").strip().lower() != "deny"
-    cl_span = min(DEF_CLAMP_LINES, ml)
     sl, el, bo = args.get("StartLine"), args.get("EndLine"), args.get("ByteOffset")
+    def_ml = DEF_RANGED_MAX_LINES if el is not None else DEF_UNBOUNDED_MAX_LINES
+    def_mb = DEF_RANGED_MAX_BYTES if el is not None else DEF_UNBOUNDED_MAX_BYTES
+    ml = _eint2("AGY_TUNE_READ_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_LINES", def_ml, 1)
+    mb = _eint2("AGY_TUNE_READ_MAX_BYTES", "AGY_CONTEXT_GUARD_MAX_BYTES", def_mb, 1)
+    clamp = (_env2("AGY_TUNE_READ_MODE", "AGY_CONTEXT_GUARD_MODE") or "clamp").lower() != "deny"
+    cl_span = min(DEF_CLAMP_LINES, ml)
     if (sl is not None and int(sl) <= 0) or (el is not None and int(el) <= 0) or (sl is not None and el is not None and int(sl) > int(el)):
         print(json.dumps({"decision": "deny", "reason": f"context-guard: invalid range {sl}-{el} for {os.path.basename(path)}."})); return 0
     if bo is not None:
@@ -169,7 +180,7 @@ def _under_root(path: str, root: str) -> bool:
 
 def _safe_rm_roots(cwd: str) -> list[str]:
     roots = ["/tmp", "/private/tmp", os.environ.get("TMPDIR", "").rstrip("/"), str(Path.home() / "tmp"), str(Path.home() / "scratch"), cwd.rstrip("/")]
-    extra = os.environ.get("AGY_SAFE_RM_ROOTS", "")
+    extra = _env2("AGY_TUNE_SAFE_RM_ROOTS", "AGY_SAFE_RM_ROOTS")
     if extra: roots.extend(p.rstrip("/") for p in extra.split(":") if p)
     return [os.path.realpath(r) if os.path.exists(r) else r for r in roots if r]
 
@@ -250,7 +261,7 @@ def _check_command(cmd: str, cwd: str, depth: int = 0) -> tuple[str, str] | None
     return None
 
 def cmd_shell_guard() -> int:
-    if os.environ.get("AGY_CMD_GUARD_DISABLE", "").lower() in {"1","true","yes","on"} or (state_dir(False) / "paused").exists():
+    if _env2("AGY_TUNE_CMD_GUARD").lower() in {"0","false","no","off"} or os.environ.get("AGY_CMD_GUARD_DISABLE", "").lower() in {"1","true","yes","on"} or (state_dir(False) / "paused").exists():
         print('{"decision":"allow"}'); return 0
     p = _read_json_stdin()
     tc = p.get("toolCall") or {}
@@ -265,12 +276,14 @@ def cmd_shell_guard() -> int:
         print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: remote download piped into a shell requires confirmation"})); return 0
     if re.search(r"\bagy\s+plugin\s+(?:disable|uninstall)\b[^;&|]*\bagy-tune\b", cmd):
         print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: disabling or removing agy-tune requires confirmation"})); return 0
-    if bool(args.get("IsDaemon")) and os.environ.get("AGY_SSD_GUARD_DISABLE", "").lower() not in {"1","true","yes","on"} and not _has_unquoted_redirect(cmd):
+    ssd_off = _env2("AGY_TUNE_SSD_GUARD").lower() in {"0","false","no","off"} or os.environ.get("AGY_SSD_GUARD_DISABLE", "").lower() in {"1","true","yes","on"}
+    if bool(args.get("IsDaemon")) and not ssd_off and not _has_unquoted_redirect(cmd):
         print(json.dumps({"decision": "force_ask", "reason": "cmd-guard: daemon without output redirection may trigger agy O(T^2) task-*.log SSD write amplification; add '> /tmp/daemon.log 2>&1' or confirm"})); return 0
     print('{"decision":"allow"}'); return 0
 
 def cmd_session_start() -> int:
-    if os.environ.get("AGY_SESSION_START_DISABLED") == "1": print("{}"); return 0
+    sm = _env2("AGY_TUNE_SNAPSHOT").lower()
+    if sm in {"off", "0", "false"} or os.environ.get("AGY_SESSION_START_DISABLED") == "1": print("{}"); return 0
     p = _read_json_stdin()
     ws = p.get("workspacePaths") or p.get("workspace_paths")
     cwd = ws[0] if isinstance(ws, list) and ws and isinstance(ws[0], str) else (p.get("cwd") or os.getcwd())

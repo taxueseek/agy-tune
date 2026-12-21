@@ -8,13 +8,13 @@
 
 ---
 
-## v1.5.0 核心改进
+## v1.6.0 核心改进
 
-- **会话级去重 v2 与精准节省统计**：全会话去重（`TTL=-1`）、部分重叠行通过原生 `overwrite` 自动裁剪、压缩后按会话哈希精准清缓存（不误杀并发窗口），并在 `events.jsonl` 与 `audit` 中精确统计 `saved_bytes` / `saved_lines`。
-- **长上下文读图硬拦截（`>=120k`）**：当会话上下文达到 120k tokens 时，拦截直接读取图片文件（`PNG`/`JPG`/`WEBP`/`GIF`/`BMP`）并引导委派子代理只返文本，普通代码读取零开销。
-- **`SessionStart` 全量采样与单文件 `post-compact` 环形状态**：`SessionStart` 先扫全目录再排序并过滤媒体/二进制噪音；`post-compact` 将每会话状态收敛为单个 64 槽二进制环形文件（`restore-state.bin`），并改为仅扫新增增量尾部。
-- **更聪明的 `cmd-guard` 与 SSD 写入放大防护**：支持追踪同命令内的 `mktemp` 与 `brain/.../scratch` 安全临时变量（并支持 `AGY_SAFE_RM_ROOTS` 扩展），消除合法临时清理误弹窗；拦截未重定向的 daemon 写入放大；新增 `ssd-audit`（SMART + task log + Codex SQLite + 活跃进程写入监控）。
-- **Skill ROI 二维体检与 CLI / Desktop 自动探测**：新增 `doctor --skill-roi [--days 30]`，将 Skill 前缀占用与近 30 天实际 `read_file` 调用次数交叉对比，精准锁定 0 使用归档候选；统一 `get_app_data_dir()` 自动兼容 `antigravity-cli` 与 Desktop（`antigravity`）。
+- **分层 `read_file` 预算（第一性原理止损）**：将无行号盲读与定向切片读分层——未传行号的盲读限 `300L / 12 KiB`（超限自动裁剪至 200 行内），显式传 `StartLine`/`EndLine` 的定向读放宽至 `400L / 18 KiB`，避免为省少量缓存 token 而强拆一次 `~6–8s` TTFT 往返。
+- **模块化 C99 内核与奥卡姆瘦身**：将 2,868 行单体 `scripts/context_guard.c` 拆分为 8 个自明模块（`src/`：`common.c`、`guard_read.c`、`guard_cmd.c`、`session.c`、`diag_doctor.c`、`diag_audit.c`、`ledger.c`、`main.c`），仍编译为单个 `~166 KB` 零依赖原生二进制；移除冗余 `run.py`、`bin/context-guard` 软链与低相关 `ssd_audit.py`，非 C 脚本精简 45%。
+- **零 fork 富快照与 `agy-fast` 共存自退让**：`SessionStart` 在 `~2.4 ms` 内直读 `.git/logs/HEAD`（近 3 条 commit）与 `Makefile` 顶层 targets，严格按 UTF-8 字符边界截断（彻底消除中文半字截断）；检测到已启用 `agy-fast` 时默认自动退让（`-99.7%` 重复快照字节，可设 `AGY_TUNE_SNAPSHOT=force` 覆盖）。
+- **双账本审计与全栈环境体检**：`audit` 新增耗时与轮次归因账本（单工具轮次比、连续同类空轮、只读 Shell 占比、空 UI 进度轮、缓存断档主因）；`doctor` 新增 CLI/Desktop 停用插件残留 MCP 扫描、多插件共存冲突提示、原生 C `--storage` 存储盘点，且 `--clean-safe` 一并清理超期（`>7d >=10MB`）`task-*.log`。
+- **统一自明配置与提示**：统一收敛至 `AGY_TUNE_*` 环境变量（保留全部 `AGY_CONTEXT_GUARD_*` 旧别名并在 `status` 提示），所有拦截理由直接给出触发阈值、覆盖变量与下一步动作。
 
 ---
 
@@ -59,8 +59,8 @@ sh ~/.gemini/config/plugins/agy-tune/skills/agy-tune/scripts/run.sh check --work
 npx -y agy-tune status
 npx -y agy-tune pause && npx -y agy-tune resume
 npx -y agy-tune doctor --workspace "$PWD" --skill-roi --days 30
+npx -y agy-tune doctor --workspace "$PWD" --storage
 npx -y agy-tune doctor --workspace "$PWD" --clean-safe
-npx -y agy-tune ssd-audit
 
 # 3. 按需开启或关闭 ACP 自动压缩（默认关闭以保持 0 ms Stop 开销）
 npx -y agy-tune compact --dry-run
@@ -75,20 +75,21 @@ npx -y agy-tune ledger show
 
 ## 环境变量
 
-| 变量 | 默认值 | 说明 |
+| 变量（统一 `AGY_TUNE_*`，兼容旧 `AGY_CONTEXT_GUARD_*`） | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AGY_CONTEXT_GUARD_MAX_LINES` | `250` | 单次 `read_file` 允许的最大行数或切片跨度 |
-| `AGY_CONTEXT_GUARD_MAX_BYTES` | `9011` | 单次 `read_file` 允许的最大字节数（8.8 KiB，低于 Antigravity 约 10 KB 落盘阈值；拦截压缩单行大文件） |
-| `AGY_CONTEXT_GUARD_DEDUP_SEC` | `-1` | `-1` 为会话级去重直到压缩；`0` 关闭；正数为秒级时间窗 |
-| `AGY_CONTEXT_GUARD_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为不超过 200 行且不超过字节上限）或 `deny`（硬拦截） |
-| `AGY_CONTEXT_GUARD_IMG_CTX_TOKENS` | `120000` | 触发长上下文读图硬拦截的 token 阈值（设 `AGY_CONTEXT_GUARD_ALLOW_LONG_IMG=1` 可临时放行） |
-| `AGY_CMD_GUARD_DISABLE` | `0` | 设为 `1` 跳过 `run_command` 安全守卫 |
-| `AGY_SAFE_RM_ROOTS` | *(空)* | 冒号分隔的额外安全目录列表，允许直接 `rm -rf` 而无需二次确认 |
-| `AGY_AUTO_COMPACT` | `0` | 兼容用环境变量；`compact --enable` 写哨兵文件并启用原生 ACP 自动压缩，无需环境变量 |
-| `AGY_POST_COMPACT_DISABLE` | `0` | 设为 `1` 关闭压缩后一次性工作区锚点恢复 |
-| `AGY_CONTEXT_GUARD_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused`、二进制去重/恢复环形文件、`events.jsonl` 与 `tuning-ledger.jsonl` 目录 |
-| `AGY_HOME` | `~/.gemini` | 覆盖 `doctor` 与 `audit` 扫描的 Antigravity 配置根目录 |
-| `AGY_APP_DATA_DIR` | *(自动探测)* | 覆盖 `AGY_HOME` 下的应用子目录（自动探测 `antigravity-cli` 或 Desktop `antigravity`） |
+| `AGY_TUNE_READ_MAX_LINES` | 盲读 `300` / 定向 `400` | 单次 `read_file` 允许的最大行数或切片跨度 |
+| `AGY_TUNE_READ_MAX_BYTES` | 盲读 `12288` / 定向 `18432` | 单次 `read_file` 允许的最大字节数（12 KiB / 18 KiB） |
+| `AGY_TUNE_DEDUP_SEC` | `-1` | `-1` 为会话级去重直到压缩；`0` 关闭；正数为秒级时间窗 |
+| `AGY_TUNE_READ_MODE` | `clamp` | `clamp`（默认，通过原生 `overwrite` 自动裁剪为不超过 200 行且不超过字节上限）或 `deny`（硬拦截） |
+| `AGY_TUNE_IMG_CTX_TOKENS` | `120000` | 触发长上下文读图硬拦截的 token 阈值（设 `AGY_TUNE_ALLOW_LONG_IMG=1` 可临时放行） |
+| `AGY_TUNE_CMD_GUARD` | `1` | 设为 `0` 跳过 `run_command` 安全守卫（兼容 `AGY_CMD_GUARD_DISABLE=1`） |
+| `AGY_TUNE_SSD_GUARD` | `1` | 设为 `0` 跳过未重定向 daemon 写放大拦截（兼容 `AGY_SSD_GUARD_DISABLE=1`） |
+| `AGY_TUNE_SAFE_RM_ROOTS` | *(空)* | 冒号分隔的额外安全目录列表，允许直接 `rm -rf` 而无需二次确认 |
+| `AGY_TUNE_SNAPSHOT` | `auto` | `auto`（默认，检测到 `agy-fast` 时自动退让）、`force`（强制输出）或 `off` |
+| `AGY_TUNE_POST_COMPACT` | `1` | 设为 `0` 关闭压缩后一次性工作区锚点恢复（兼容 `AGY_POST_COMPACT_DISABLE=1`） |
+| `AGY_TUNE_DATA_DIR` | `PLUGIN_DATA` | 覆盖 `paused`、二进制去重/恢复环形文件、`events.jsonl` 与 `tuning-ledger.jsonl` 目录 |
+| `AGY_TUNE_HOME` | `~/.gemini` | 覆盖 `doctor` 与 `audit` 扫描的 Antigravity 配置根目录（兼容 `AGY_HOME`） |
+| `AGY_TUNE_APP_DATA_DIR` | *(自动探测)* | 覆盖 `AGY_TUNE_HOME` 下的应用子目录（自动探测 `antigravity-cli` 或 Desktop `antigravity`） |
 
 ---
 
