@@ -1,4 +1,4 @@
-/* agy-tune v1.6.0 shared internal header — unified native C99 engine */
+/* agy-tune v1.5.1 shared internal header — unified native C99 engine */
 #ifndef AGY_TUNE_H
 #define AGY_TUNE_H
 
@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define AGY_TUNE_VERSION "1.6.0"
+#define AGY_TUNE_VERSION "1.5.1"
 
 /* Tiered read_file budgets (first-principles: avoid splitting targeted reads into extra ~6-8s TTFT turns) */
 #define DEF_UNBOUNDED_MAX_LINES 300

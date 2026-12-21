@@ -1,4 +1,4 @@
-# AGY Tune Architecture (v1.6.0)
+# AGY Tune Architecture (v1.5.1)
 
 ## 1. First-Principles Cost & Latency Model
 

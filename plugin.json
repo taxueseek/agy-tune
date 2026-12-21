@@ -1,7 +1,7 @@
 {
   "name": "agy-tune",
   "displayName": "AGY Tune",
-  "version": "1.6.0",
+  "version": "1.5.1",
   "description": "Antigravity performance & token optimizer: low-token rules (CLI + Desktop) and modular ~2ms native C99 engine (tiered read_file guard, cmd-guard, zero-fork SessionStart snapshot, post-compact restore, opt-in ACP auto-compact, doctor with coexistence/stale-MCP/storage checks, token+latency audit, ledger, one-shot check).",
   "logo": "assets/logo.svg",
   "author": {
