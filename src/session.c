@@ -114,14 +114,18 @@ int cmd_session_start(void) {
         if (agy_fast_is_enabled(gh)) { puts("{}"); return 0; }
     }
 
-    char sbuf[16384], cwd[4096] = ""; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
+    char sbuf[16384], cwd[4096] = "", cid[128] = "", root_cid[128] = ""; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
     if (slen) {
+        jval_str(jobj_get(raw, "conversationId"), cid, sizeof(cid));
+        jval_str(jobj_get(raw, "rootConversationId"), root_cid, sizeof(root_cid));
         const char *ws = jobj_get(raw, "workspacePaths"); if (!ws) ws = jobj_get(raw, "workspace_paths");
         if (ws && *ws == '[') jval_str(skip_ws(ws + 1), cwd, sizeof(cwd));
         const char *ks[] = {"cwd","workspace","workspacePath","workspace_path","root",NULL};
         for (int i = 0; ks[i] && !cwd[0]; i++) jval_str(jobj_get(raw, ks[i]), cwd, sizeof(cwd));
     }
     if (raw != sbuf) free(raw);
+    /* Subagent / swarm / workflow child auto-yield: rootConversationId != conversationId avoids injecting redundant top-level snapshots */
+    if (!force_snap && root_cid[0] && cid[0] && strcmp(root_cid, cid) != 0) { puts("{}"); return 0; }
     if (!cwd[0] && !getcwd(cwd, sizeof(cwd))) { puts("{}"); return 0; }
     size_t cl = strlen(cwd); while (cl > 1 && cwd[cl-1] == '/') cwd[--cl] = '\0';
     struct stat cst; const char *hm = getenv("HOME");
@@ -260,7 +264,7 @@ int cmd_stop_compact(const char *argv0) {
     }
 
     char gdir[4096]; get_gemini_home(gdir, sizeof(gdir));
-    const char *app = get_app_data_dir(gdir);
+    const char *app = resolve_surface_dir(gdir, tp);
     if (!tp[0]) snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
 
     FILE *f = fopen(tp, "rb");
@@ -409,10 +413,11 @@ int cmd_post_compact(void) {
         puts("{}"); return 0;
     }
 
-    char cid[128] = "", cwd[4096] = "", tp[4200] = "";
+    char cid[128] = "", cwd[4096] = "", tp[4200] = "", adir[4200] = "";
     const char *cv = jobj_get(raw, "conversationId"); if (!cv) cv = jobj_get(raw, "session_id");
     jval_str(cv, cid, sizeof(cid));
     jval_str(jobj_get(raw, "transcriptPath"), tp, sizeof(tp));
+    jval_str(jobj_get(raw, "artifactDirectoryPath"), adir, sizeof(adir));
     const char *ws = jobj_get(raw, "workspacePaths"); if (!ws) ws = jobj_get(raw, "workspace_paths");
     if (ws && *ws == '[') jval_str(skip_ws(ws + 1), cwd, sizeof(cwd));
     if (!cwd[0]) jval_str(jobj_get(raw, "cwd"), cwd, sizeof(cwd));
@@ -421,7 +426,7 @@ int cmd_post_compact(void) {
 
     if (!tp[0]) {
         char gdir[4096]; get_gemini_home(gdir, sizeof(gdir));
-        const char *app = get_app_data_dir(gdir);
+        const char *app = resolve_surface_dir(gdir, adir);
         snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, cid);
     }
 

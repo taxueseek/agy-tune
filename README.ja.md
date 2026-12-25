@@ -100,6 +100,12 @@ npx -y agy-tune compact --enable   # センチネル + Stop Hook を有効化；
 
 ## 更新履歴
 
+### v1.6.0
+- **`read_file` 誤拒否の解消と Antigravity CLI 1.6.4 マルチモーダル対応**：複数行の UTF-8 テキスト（`<=300L`・`>12 KiB`）を minified 誤判定で拒否せずバイト予算内で自動クランプ。範囲指定超過時も `200L` へ急落させず `400L / 18 KiB` で単調クランプ（単一パス化で `+9.0%` 高速化）。`.docx`/`.xlsx`/`.pptx`/`.heic`/`.webm` 等の非テキスト・マルチモーダル指定への `StartLine`/`EndLine` 注入を防止。
+- **サブエージェント `SessionStart` 自動譲歩**：`rootConversationId != conversationId` を検知して `{}` を返却（`-99.8%` バイト、`+24.1%` 高速化）。
+- **CLI / App デュアルサーフェス対応と `cmd-guard` 誤検知削減**：`transcriptPath` からサーフェスを動的判定し、3 サーフェス全ての `brain/*/scratch` を安全認識。`git tag --sort` 等の読み取りクエリや `rg`/`git commit` 内の SQL 文字列の誤検知を解消。
+- **マルチサーフェスストレージ診断**：`doctor --storage --surface cli|app|ide|all` で `conversations/` 容量と `agy conversations compact|clean` 提案を追加、ワークスペース `.agents/hooks.json` も監査（バイナリ増分 `+8 B`）。
+
 ### v1.5.1
 - **階層化 `read_file` 予算**：無指定読込（`300L / 12 KiB`）と範囲指定読込（`400L / 18 KiB`）を分離し、意図的なスライス読込の過剰分割を解消。
 - **モジュール化 C99 コア（`src/`）と軽量化**：2,868 行の単一ファイルを 8 モジュールへ分割（単一 `~166 KB` バイナリ維持）。重複していた `run.py`・`bin/context-guard`・`ssd_audit.py` を削除（非 C スクリプト -45%）。

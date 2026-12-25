@@ -151,14 +151,24 @@ static bool safe_var_has(const SafeVarSet *sv, const char *name) {
 static bool is_agy_scratch_path(const char *p, const char *hm) {
     (void)hm;
     if (!p || !*p || has_parent_trav(p)) return false;
-    char gdir[4096], pref[4224];
+    char gdir[4096], gdir_rp[4096];
     get_gemini_home(gdir, sizeof(gdir));
     if (!gdir[0]) return false;
-    snprintf(pref, sizeof(pref), "%s/%s/brain/", gdir, get_app_data_dir(gdir));
-    size_t pl = strlen(pref);
-    if (strncmp(p, pref, pl) != 0) return false;
-    const char *sc = strstr(p + pl, "/scratch");
-    return sc && (sc[8] == '\0' || sc[8] == '/');
+    const char *bases[2] = { gdir, realpath(gdir, gdir_rp) ? gdir_rp : NULL };
+    static const char *const SURFS[] = {"antigravity-cli", "antigravity", "antigravity-ide", NULL};
+    for (int bi = 0; bi < 2; bi++) {
+        if (!bases[bi] || (bi == 1 && !strcmp(bases[0], bases[1]))) continue;
+        for (int si = 0; SURFS[si]; si++) {
+            char pref[4224];
+            snprintf(pref, sizeof(pref), "%s/%s/brain/", bases[bi], SURFS[si]);
+            size_t pl = strlen(pref);
+            if (strncmp(p, pref, pl) == 0) {
+                const char *sc = strstr(p + pl, "/scratch");
+                if (sc && (sc[8] == '\0' || sc[8] == '/')) return true;
+            }
+        }
+    }
+    return false;
 }
 
 static int build_safe_rm_roots(const char *cwd, char roots[16][4096]) {
@@ -354,6 +364,67 @@ static bool remote_pipe_exec(const char *cmd) {
 static bool guard_command_depth(const char *cmd, const char *cwd, SafeVarSet *sv, int depth,
                                 const char **dec_out, char *rsn, size_t rcap);
 
+static bool is_git_tag_readonly(char (*T)[512], int sub_i, int N) {
+    bool query_flag = false, has_pos = false;
+    for (int i = sub_i + 1; i < N; i++) {
+        const char *a = T[i];
+        if (!strcmp(a, "--")) { if (i + 1 < N) has_pos = true; break; }
+        if (a[0] == '-' && a[1]) {
+            if (!strcmp(a, "-a") || !strcmp(a, "--annotate") || !strcmp(a, "-s") || !strcmp(a, "--sign") ||
+                !strcmp(a, "-u") || !strcmp(a, "--local-user") || !strcmp(a, "-f") || !strcmp(a, "--force") ||
+                !strcmp(a, "-d") || !strcmp(a, "--delete") || !strcmp(a, "-m") || !strcmp(a, "--message") ||
+                !strcmp(a, "-F") || !strcmp(a, "--file") || !strcmp(a, "-e") || !strcmp(a, "--edit") ||
+                !strncmp(a, "--local-user=", 13) || !strncmp(a, "--message=", 10) || !strncmp(a, "--file=", 7))
+                return false;
+            if (!strcmp(a, "-l") || !strcmp(a, "--list") || !strcmp(a, "-v") || !strcmp(a, "--verify") ||
+                !strcmp(a, "-i") || !strcmp(a, "--ignore-case") || !strcmp(a, "--merged") || !strcmp(a, "--no-merged") ||
+                !strcmp(a, "--contains") || !strcmp(a, "--no-contains") || !strcmp(a, "--points-at") ||
+                !strcmp(a, "--column") || !strcmp(a, "--no-column") || !strcmp(a, "--color") ||
+                !strncmp(a, "-n", 2) || !strncmp(a, "--sort=", 7) || !strncmp(a, "--format=", 9) ||
+                !strncmp(a, "--contains=", 11) || !strncmp(a, "--no-contains=", 14) ||
+                !strncmp(a, "--merged=", 9) || !strncmp(a, "--no-merged=", 12) ||
+                !strncmp(a, "--points-at=", 12) || !strncmp(a, "--column=", 9) || !strncmp(a, "--color=", 8)) {
+                query_flag = true;
+                if (!strcmp(a, "--sort") || !strcmp(a, "--format") || !strcmp(a, "--contains") ||
+                    !strcmp(a, "--no-contains") || !strcmp(a, "--merged") || !strcmp(a, "--no-merged") ||
+                    !strcmp(a, "--points-at")) {
+                    if (i + 1 < N && T[i + 1][0] != '-') i++;
+                }
+                continue;
+            }
+            if (!strcmp(a, "--sort") || !strcmp(a, "--format")) {
+                query_flag = true;
+                if (i + 1 < N) i++;
+                continue;
+            }
+            /* Short bundled flags: check for any mutating letter */
+            if (a[1] != '-') {
+                for (const char *c = a + 1; *c; c++) {
+                    if (strchr("asufdmFe", *c)) return false;
+                    if (strchr("lvni", *c)) query_flag = true;
+                }
+            }
+        } else {
+            has_pos = true;
+        }
+    }
+    return query_flag || !has_pos;
+}
+
+static bool is_sql_exempt_cmd(const char *b0, char (*T)[512], int N) {
+    if (!strcmp(b0, "rg") || !strcmp(b0, "grep") || !strcmp(b0, "egrep") || !strcmp(b0, "fgrep")) return true;
+    if (!strcmp(b0, "git")) {
+        for (int i = 1; i < N; i++) {
+            if (!strcmp(T[i], "-C") || !strcmp(T[i], "-c") || !strcmp(T[i], "--git-dir") || !strcmp(T[i], "--work-tree")) { i++; continue; }
+            if (T[i][0] == '-') continue;
+            return !strcmp(T[i], "commit") || !strcmp(T[i], "log") || !strcmp(T[i], "diff") ||
+                   !strcmp(T[i], "show") || !strcmp(T[i], "grep") || !strcmp(T[i], "status") ||
+                   !strcmp(T[i], "tag") || !strcmp(T[i], "branch");
+        }
+    }
+    return false;
+}
+
 static bool check_segment_guard(const char *seg, const char *cwd, SafeVarSet *sv, int depth,
                                 const char **dec_out, char *rsn, size_t rcap) {
     if (depth < 3) {
@@ -446,10 +517,8 @@ static bool check_segment_guard(const char *seg, const char *cwd, SafeVarSet *sv
             if (!strcmp(sub, "push")) {
                 *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git push requires explicit user confirmation"); return true;
             } else if (!strcmp(sub, "tag")) {
-                bool list_mode = (N == sub_i + 1);
-                for (int i = sub_i + 1; i < N; i++) if (!strcmp(T[i], "-l") || !strcmp(T[i], "--list")) list_mode = true;
-                if (!list_mode) {
-                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git tag creation requires explicit user confirmation"); return true;
+                if (!is_git_tag_readonly(T, sub_i, N)) {
+                    *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: git tag creation/deletion requires explicit user confirmation"); return true;
                 }
             } else if (!strcmp(sub, "reset")) {
                 for (int i = sub_i + 1; i < N; i++) if (!strcmp(T[i], "--hard")) {
@@ -468,6 +537,12 @@ static bool check_segment_guard(const char *seg, const char *cwd, SafeVarSet *sv
             (!strcmp(T[1], "volume") && (!strcmp(T[2], "prune") || !strcmp(T[2], "rm")))) {
             *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: docker prune/volume rm requires confirmation"); return true;
         }
+    }
+
+    if (!is_sql_exempt_cmd(b0, T, N) &&
+        (ci_has_phrase(seg, "drop", "database") || ci_has_phrase(seg, "drop", "schema") ||
+         ci_has_phrase(seg, "drop", "table") || ci_has_phrase(seg, "truncate", "table"))) {
+        *dec_out = "force_ask"; snprintf(rsn, rcap, "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation"); return true;
     }
     return false;
 }
@@ -543,12 +618,6 @@ int cmd_shell_guard(void) {
 
     if ((ci_find(cmd, "agy plugin disable") || ci_find(cmd, "agy plugin uninstall")) && ci_find(cmd, "agy-tune")) {
         emit_cmd_dec("force_ask", cmd, "cmd-guard: disabling or removing agy-tune requires confirmation");
-        return 0;
-    }
-
-    if (ci_has_phrase(cmd, "drop", "database") || ci_has_phrase(cmd, "drop", "schema") ||
-        ci_has_phrase(cmd, "drop", "table") || ci_has_phrase(cmd, "truncate", "table")) {
-        emit_cmd_dec("force_ask", cmd, "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation");
         return 0;
     }
 

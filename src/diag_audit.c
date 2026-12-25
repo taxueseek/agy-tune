@@ -141,11 +141,11 @@ static bool analyze_transcript(const char *fp, const char *cid, long long mt, lo
                                     for (int k = 0; k < nden; k++) if (!strcmp(den_p[k], path)) { r->retries++; break; }
                                 }
                                 long sl = 0, el = 0; bool hs = ag && jval_long(jobj_get(ag,"StartLine"),&sl), he = ag && jval_long(jobj_get(ag,"EndLine"),&el);
-                                if (hs && he) { if (el - sl + 1 > 250) r->span250++; }
+                                if (hs && he) { if (el - sl + 1 > DEF_RANGED_MAX_LINES) r->span250++; }
                                 else if (path[0] && !has_ext(path, BIN_EXTS)) {
                                     struct stat fst;
-                                    if (stat(path, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 200) {
-                                        long fl = 0, fb = 0, clb = 0; scan_file_lb(path, 200, 1000000, 0, &fl, &fb, &clb); if (fl > 200) r->unb200++;
+                                    if (stat(path, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 300) {
+                                        long fl = 0, fb = 0, clb = 0; scan_file_lb(path, DEF_UNBOUNDED_MAX_LINES, 1000000, 0, &fl, &fb, &clb); if (fl > DEF_UNBOUNDED_MAX_LINES) r->unb200++;
                                     }
                                 }
                             } else if (!strcmp(tnm,"run_command")) {
@@ -366,7 +366,7 @@ int cmd_audit(int argc, char **argv) {
                 printf("  First-edit ctx: avg=%.1fk, median=%.1fk, p90=%.1fk, max=%.1fk\n", fe_avg/1000.0, fe_med/1000.0, fe_p90/1000.0, fe_max/1000.0);
                 printf("  Sessions >3 parallel read_file: %d/%zu (%.1f%%)\n", par3, ncod, par3*100.0/(double)ncod);
             }
-            printf("  Unbounded >200L text reads: %d, Oversized >250L slices: %d\n", unb, sp250);
+            printf("  Unbounded >%dL text reads: %d, Oversized >%dL slices: %d\n", DEF_UNBOUNDED_MAX_LINES, unb, DEF_RANGED_MAX_LINES, sp250);
             printf("  Commands: %d total, %d unthrottled, %d read-only (%.1f%%); work_efficiently reminders: %d\n", tcmd, ucmd, rcmd, ro_pct, rem);
             printf("  Latency & turns: single-tool=%.1f%% (%d/%d), consec-same-tool=%d, solo-UI=%d, cache-drops(gap>60s=%d, fast=%d)\n",
                    single_pct, sturns, tturns, csame, sui, cd_gap, cd_oth);
@@ -377,7 +377,7 @@ int cmd_audit(int argc, char **argv) {
             if (ncod && top > 0) {
                 printf("\nTop %d coding sessions by first-edit ctx:\n", top);
                 int lim = (int)ncod < top ? (int)ncod : top;
-                for (int i=0;i<lim;i++) { SessRow *r=&coding[i]; printf("  %s %.8s base=%.1fk ctx=%.1fk peak=%.1fk reads=%d parMax=%d unthrotCmd=%d unb200=%d span250=%d\n", r->date, r->conv_id, r->first_turn_ctx/1000.0, r->first_edit_ctx/1000.0, r->peak_ctx/1000.0, r->first_edit_reads, r->max_par_reads, r->unthrot_cmds, r->unb200, r->span250); }
+                for (int i=0;i<lim;i++) { SessRow *r=&coding[i]; printf("  %s %.8s base=%.1fk ctx=%.1fk peak=%.1fk reads=%d parMax=%d unthrotCmd=%d unb300=%d span400=%d\n", r->date, r->conv_id, r->first_turn_ctx/1000.0, r->first_edit_ctx/1000.0, r->peak_ctx/1000.0, r->first_edit_reads, r->max_par_reads, r->unthrot_cmds, r->unb200, r->span250); }
             }
         }
     }

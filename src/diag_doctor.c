@@ -164,22 +164,41 @@ static void scan_skills_rec(const char *root, const char *lbl, int depth,
 }
 
 typedef struct {
-    int zc, lc, tl_cnt, tl_large, tl_stale, brain_dirs, stale_60d;
-    long long lbytes, tl_bytes, tl_max, conv_db_bytes, transcript_bytes;
+    int zc, lc, tl_cnt, tl_large, tl_stale, brain_dirs, stale_60d, conv_files;
+    long long lbytes, tl_bytes, tl_max, conv_db_bytes, transcript_bytes, conv_bytes, precompact_bytes;
 } StorageStats;
+
+static void sum_flat_dir(const char *dir, long long *bytes, int *files) {
+    DIR *dp = opendir(dir); if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        if (de->d_name[0] == '.') continue;
+        char fp[4480]; join_path(fp, sizeof(fp), dir, de->d_name);
+        struct stat st;
+        if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (bytes) (*bytes) += (long long)st.st_size;
+            if (files) (*files)++;
+        }
+    }
+    closedir(dp);
+}
 
 static void scan_storage_stats(const char *gh, const char *appdir, StorageStats *s) {
     memset(s, 0, sizeof(*s));
     time_t now = time(NULL);
     time_t stale_7d = now - 7 * 86400;
     time_t stale_60d = now - 60 * 86400;
-    char cdir[4224], ldir[4224], bdir[4224], dbp[4224];
+    char cdir[4224], ldir[4224], bdir[4224], dbp[4224], convd[4224], precd[4224];
     snprintf(cdir, sizeof(cdir), "%s/%s/crashes", gh, appdir);
     snprintf(ldir, sizeof(ldir), "%s/%s/log", gh, appdir);
     snprintf(bdir, sizeof(bdir), "%s/%s/brain", gh, appdir);
     snprintf(dbp, sizeof(dbp), "%s/%s/conversation_summaries.db", gh, appdir);
+    snprintf(convd, sizeof(convd), "%s/%s/conversations", gh, appdir);
+    snprintf(precd, sizeof(precd), "%s/%s/conversations_precompact", gh, appdir);
     struct stat dbst;
     if (stat(dbp, &dbst) == 0 && S_ISREG(dbst.st_mode)) s->conv_db_bytes = (long long)dbst.st_size;
+    sum_flat_dir(convd, &s->conv_bytes, &s->conv_files);
+    sum_flat_dir(precd, &s->precompact_bytes, NULL);
 
     DIR *dp = opendir(cdir);
     if (dp) {
@@ -248,10 +267,40 @@ static void scan_storage_stats(const char *gh, const char *appdir, StorageStats 
     }
 }
 
+static void print_storage_json_obj(const char *appdir, const StorageStats *ss) {
+    printf("{\"app_dir\":\"%s\",\"conversations_files\":%d,\"conversations_bytes\":%lld,\"precompact_bytes\":%lld,"
+           "\"conversation_db_bytes\":%lld,\"brain_sessions\":%d,\"stale_sessions_60d\":%d,\"transcript_bytes\":%lld,"
+           "\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"stale_large_task_logs_7d\":%d,"
+           "\"cli_log_files\":%d,\"cli_log_bytes\":%lld,\"zero_byte_crashes\":%d}",
+           appdir, ss->conv_files, ss->conv_bytes, ss->precompact_bytes,
+           ss->conv_db_bytes, ss->brain_dirs, ss->stale_60d, ss->transcript_bytes,
+           ss->tl_cnt, ss->tl_bytes, ss->tl_max, ss->tl_large, ss->tl_stale, ss->lc, ss->lbytes, ss->zc);
+}
+
+static void print_storage_human(const char *appdir, const StorageStats *ss) {
+    printf("AGY Tune Storage Report (%s)\n"
+           "============================================================\n"
+           "Conversations   : %d files (%.1f MB; precompact backups %.1f MB), DB %.1f MB\n"
+           "Brain sessions  : %d dirs (%d stale >60d), transcripts %.1f MB\n"
+           "Task logs       : %d files (%.1f MB, max %.1f MB, >=10MB: %d, stale >7d: %d)\n"
+           "CLI & crashes   : %d logs (%.1f MB), %d empty crash logs\n",
+           appdir, ss->conv_files, (double)ss->conv_bytes/(1024.0*1024.0), (double)ss->precompact_bytes/(1024.0*1024.0),
+           (double)ss->conv_db_bytes/(1024.0*1024.0),
+           ss->brain_dirs, ss->stale_60d, (double)ss->transcript_bytes/(1024.0*1024.0),
+           ss->tl_cnt, (double)ss->tl_bytes/(1024.0*1024.0), (double)ss->tl_max/(1024.0*1024.0), ss->tl_large, ss->tl_stale,
+           ss->lc, (double)ss->lbytes/(1024.0*1024.0), ss->zc);
+    if (ss->conv_bytes >= 500LL * 1024 * 1024 || ss->stale_60d >= 50)
+        puts("Next (CLI 1.6+) : run 'agy conversations compact --dry-run' or 'agy conversations clean --older-than 60d --dry-run'.");
+    if (ss->tl_stale > 0 || ss->zc >= 5 || ss->lc > 30)
+        puts("Next (safe log) : run 'agy-tune doctor --clean-safe' to reclaim safe stale logs.");
+}
+
 int cmd_doctor(int argc, char **argv, const char *argv0) {
-    char ws[4096] = ""; bool clean_safe = false, skill_roi = false, storage_only = false, aj = false, aa = false; int roi_days = 30;
+    char ws[4096] = ""; const char *surf_arg = NULL;
+    bool clean_safe = false, skill_roi = false, storage_only = false, aj = false, aa = false; int roi_days = 30;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--workspace") && i+1 < argc) snprintf(ws, sizeof(ws), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--surface") && i+1 < argc) surf_arg = argv[++i];
         else if (!strcmp(argv[i], "--clean-safe")) clean_safe = true;
         else if (!strcmp(argv[i], "--skill-roi")) skill_roi = true;
         else if (!strcmp(argv[i], "--storage")) storage_only = true;
@@ -264,34 +313,37 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
     const char *ahe = getenv("AGY_AGENTS_HOME");
     char gh[4096], ah[4096], proot[4096] = ".";
     get_gemini_home(gh, sizeof(gh));
+    bool all_surfaces = surf_arg && !strcasecmp(surf_arg, "all");
     const char *appdir = get_app_data_dir(gh);
+    if (surf_arg && !all_surfaces) {
+        if (!strcasecmp(surf_arg, "cli") || !strcmp(surf_arg, "antigravity-cli")) appdir = "antigravity-cli";
+        else if (!strcasecmp(surf_arg, "app") || !strcasecmp(surf_arg, "desktop") || !strcmp(surf_arg, "antigravity")) appdir = "antigravity";
+        else if (!strcasecmp(surf_arg, "ide") || !strcmp(surf_arg, "antigravity-ide")) appdir = "antigravity-ide";
+        else appdir = surf_arg;
+    }
     if (ahe && *ahe) snprintf(ah, sizeof(ah), "%s", ahe); else snprintf(ah, sizeof(ah), "%s/.agents", hm);
     if (argv0 && realpath(argv0, proot)) {
         char *s1 = strrchr(proot, '/'); if (s1) { *s1 = '\0'; char *s2 = strrchr(proot, '/'); if (s2) *s2 = '\0'; }
     }
 
     if (storage_only) {
-        StorageStats ss; scan_storage_stats(gh, appdir, &ss);
-        if (aj || aa) {
-            printf("{\"app_dir\":\"%s\",\"conversation_db_bytes\":%lld,\"brain_sessions\":%d,\"stale_sessions_60d\":%d,\"transcript_bytes\":%lld,"
-                   "\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"stale_large_task_logs_7d\":%d,"
-                   "\"cli_log_files\":%d,\"cli_log_bytes\":%lld,\"zero_byte_crashes\":%d}\n",
-                   appdir, ss.conv_db_bytes, ss.brain_dirs, ss.stale_60d, ss.transcript_bytes,
-                   ss.tl_cnt, ss.tl_bytes, ss.tl_max, ss.tl_large, ss.tl_stale, ss.lc, ss.lbytes, ss.zc);
-        } else {
-            printf("AGY Tune Storage Report (%s)\n"
-                   "============================================================\n"
-                   "Conversation DB : %.1f MB\n"
-                   "Brain sessions  : %d dirs (%d stale >60d), transcripts %.1f MB\n"
-                   "Task logs       : %d files (%.1f MB, max %.1f MB, >=10MB: %d, stale >7d: %d)\n"
-                   "CLI & crashes   : %d CLI logs (%.1f MB), %d empty crash logs\n",
-                   appdir, (double)ss.conv_db_bytes/(1024.0*1024.0),
-                   ss.brain_dirs, ss.stale_60d, (double)ss.transcript_bytes/(1024.0*1024.0),
-                   ss.tl_cnt, (double)ss.tl_bytes/(1024.0*1024.0), (double)ss.tl_max/(1024.0*1024.0), ss.tl_large, ss.tl_stale,
-                   ss.lc, (double)ss.lbytes/(1024.0*1024.0), ss.zc);
-            if (ss.tl_stale > 0 || ss.zc >= 5 || ss.lc > 30)
-                puts("Next            : run 'agy-tune doctor --clean-safe' to reclaim safe stale logs.");
+        if (all_surfaces) {
+            static const char *const ALL_SURFS[] = {"antigravity-cli", "antigravity", "antigravity-ide", NULL};
+            if (aj || aa) fputs("{\"surfaces\":[", stdout);
+            int printed = 0;
+            for (int i = 0; ALL_SURFS[i]; i++) {
+                char sp[4224]; join_path(sp, sizeof(sp), gh, ALL_SURFS[i]);
+                struct stat st; if (stat(sp, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+                StorageStats ss; scan_storage_stats(gh, ALL_SURFS[i], &ss);
+                if (aj || aa) { if (printed++) putchar(','); print_storage_json_obj(ALL_SURFS[i], &ss); }
+                else { if (printed++) puts(""); print_storage_human(ALL_SURFS[i], &ss); }
+            }
+            if (aj || aa) puts("]}");
+            return 0;
         }
+        StorageStats ss; scan_storage_stats(gh, appdir, &ss);
+        if (aj || aa) { print_storage_json_obj(appdir, &ss); putchar('\n'); }
+        else print_storage_human(appdir, &ss);
         return 0;
     }
 
@@ -432,9 +484,9 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
                 if (*v == '{' && jval_bool(jobj_get(v, "disabled"), &dval) && dval) {
                     mcp_zombies++;
                     char msg[256], fix[256];
-                    snprintf(msg, sizeof(msg), "Fake-disabled MCP '%s' in %s (agy still spawns disabled stdio servers).", nm, mcp_rels[i]);
-                    snprintf(fix, sizeof(fix), "Move '%s' to mcp_config.disabled.json and remove from %s.", nm, mcp_rels[i]);
-                    add_finding(findings, &nf, 128, "HIGH", "mcp", msg, fix, 0, 300, "SAFE_REVERSIBLE");
+                    snprintf(msg, sizeof(msg), "Disabled MCP '%s' in %s (honored by CLI 1.6+/App 2.42+; legacy builds may still spawn stdio).", nm, mcp_rels[i]);
+                    snprintf(fix, sizeof(fix), "Verify with 'agy mcp list', or remove '%s' from %s if unused.", nm, mcp_rels[i]);
+                    add_finding(findings, &nf, 128, "INFO", "mcp", msg, fix, 0, 0, "SAFE_REVERSIBLE");
                 }
                 p = skip_jval(v); if (!p) break; p = skip_ws(p); if (*p == ',') p = skip_ws(p + 1);
             }
@@ -670,6 +722,10 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
     }
     char hfiles[32][4160]; int nhf = 0;
     join_path(hfiles[nhf++], 4160, gh, "config/hooks.json");
+    if (ws[0]) {
+        char wsh[4160]; join_path(wsh, sizeof(wsh), ws, ".agents/hooks.json");
+        if (access(wsh, R_OK) == 0 && nhf < 32) snprintf(hfiles[nhf++], 4160, "%s", wsh);
+    }
     pdp = opendir(pdir_root);
     if (pdp) {
         struct dirent *de;
@@ -757,10 +813,11 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
         char m[256]; snprintf(m, sizeof(m), "%d task-*.log file(s) >= 10 MB (stale >7d: %d, max %.1f MB, total %.1f MB).", ss.tl_large, ss.tl_stale, (double)ss.tl_max/(1024.0*1024.0), (double)ss.tl_bytes/(1024.0*1024.0));
         add_finding(findings, &nf, 128, ss.tl_max >= 50LL * 1024 * 1024 ? "MEDIUM" : "INFO", "state", m, "Run 'agy-tune doctor --storage' to inspect or '--clean-safe' to remove stale >7d task logs.", 0, 0, "SAFE_REVERSIBLE");
     }
-    if (ss.conv_db_bytes >= 500LL * 1024 * 1024 || ss.stale_60d >= 100) {
-        char m[256]; snprintf(m, sizeof(m), "Local Antigravity storage: conv DB %.1f MB, %d/%d brain sessions >60d old (transcripts %.1f MB).",
+    if (ss.conv_bytes >= 500LL * 1024 * 1024 || ss.conv_db_bytes >= 500LL * 1024 * 1024 || ss.stale_60d >= 100) {
+        char m[256]; snprintf(m, sizeof(m), "Local Antigravity storage (%s): conversations %.1f MB (%d files), DB %.1f MB, %d/%d brain >60d (transcripts %.1f MB).",
+                              appdir, (double)ss.conv_bytes/(1024.0*1024.0), ss.conv_files,
                               (double)ss.conv_db_bytes/(1024.0*1024.0), ss.stale_60d, ss.brain_dirs, (double)ss.transcript_bytes/(1024.0*1024.0));
-        add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --storage' for breakdown and archive old brain sessions.", 0, 0, "REVIEW");
+        add_finding(findings, &nf, 128, "INFO", "state", m, "Run 'agy-tune doctor --storage --surface all', 'agy conversations compact --dry-run', or 'agy conversations clean --older-than 60d --dry-run'.", 0, 0, "REVIEW");
     }
     if (norph) { char m[256]; snprintf(m, sizeof(m), "%d orphaned sidecar entry(ies) for disabled plugin(s): %s.", norph, orphans[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove disabled plugin entries from config/config.json sidecars.", 0, 0, "SAFE_REVERSIBLE"); }
     if (nghost) { char m[256]; snprintf(m, sizeof(m), "%d ghost plugin entry(ies) in config/config.json not found on disk: %s.", nghost, ghosts[0]); add_finding(findings, &nf, 128, "INFO", "state", m, "Remove stale plugin entries from config/config.json.", 0, 0, "SAFE_REVERSIBLE"); }
@@ -819,8 +876,8 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
             printf("\",\"plugin_id\":\"%s\",\"files\":%d,\"bytes\":%lld,\"path\":\"", stale_mcps[i].plugin_id, stale_mcps[i].files, stale_mcps[i].bytes);
             fprint_jstr(stdout, stale_mcps[i].path, 512); fputs("\"}", stdout);
         }
-        printf("],\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"stale_large_task_logs_7d\":%d,\"conversation_db_bytes\":%lld,\"brain_sessions\":%d,\"stale_sessions_60d\":%d,\"transcript_bytes\":%lld,\"orphaned_sidecars\":[",
-               ss.zc, ss.lc, ss.lbytes, ss.tl_cnt, ss.tl_bytes, ss.tl_max, ss.tl_large, ss.tl_stale, ss.conv_db_bytes, ss.brain_dirs, ss.stale_60d, ss.transcript_bytes);
+        printf("],\"state\":{\"zero_byte_crashes\":%d,\"log_files\":%d,\"log_bytes\":%lld,\"task_log_files\":%d,\"task_log_bytes\":%lld,\"max_task_log_bytes\":%lld,\"large_task_logs\":%d,\"stale_large_task_logs_7d\":%d,\"conversations_files\":%d,\"conversations_bytes\":%lld,\"precompact_bytes\":%lld,\"conversation_db_bytes\":%lld,\"brain_sessions\":%d,\"stale_sessions_60d\":%d,\"transcript_bytes\":%lld,\"orphaned_sidecars\":[",
+               ss.zc, ss.lc, ss.lbytes, ss.tl_cnt, ss.tl_bytes, ss.tl_max, ss.tl_large, ss.tl_stale, ss.conv_files, ss.conv_bytes, ss.precompact_bytes, ss.conv_db_bytes, ss.brain_dirs, ss.stale_60d, ss.transcript_bytes);
         for (int i = 0; i < norph; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, orphans[i], 96); putchar('"'); }
         fputs("],\"ghost_plugins\":[", stdout);
         for (int i = 0; i < nghost; i++) { printf("%s\"", i?",":""); fprint_jstr(stdout, ghosts[i], 64); putchar('"'); }
@@ -837,11 +894,11 @@ int cmd_doctor(int argc, char **argv, const char *argv0) {
                "Skills prefix  : ~%d tok (%d unique, %d dup, %d heavy >120tok)\n"
                "Prompt audit   : %d rule(s), %d flagged (boosters=%d, rituals=%d, scaffolds=%d, mandate_sub=%d, bloated=%d)\n"
                "Coexistence    : agy-fast=%s (SessionStart hooks=%d, stale disabled MCP=%d)\n"
-               "Storage/state  : %d CLI logs, %d empty crashes, %d large task logs (stale>7d=%d), DB %.1f MB, %d/%d brain >60d\n"
-               "Floors/headroom: prefix ~%d/1900 tok (reclaimable ~%d, %.1f%%), hook ~%d/5 ms, zombie MCP %d/0\n",
+               "Storage/state  : %d logs, %d empty crashes, %d large task logs (stale>7d=%d), conv %.1f MB, DB %.1f MB, %d/%d brain >60d\n"
+               "Floors/headroom: prefix ~%d/1900 tok (reclaimable ~%d, %.1f%%), hook ~%d/5 ms, disabled MCP %d/0\n",
                AGY_TUNE_VERSION, rtok, rbytes, stok, nsk, ndup, heavy_cnt, rscanned, nflag, t_boost, t_rit, t_scaf, t_sub, t_bloat,
                af_coexist ? "enabled (auto-yield)" : "none", ss_hooks, nstale_mcp,
-               ss.lc, ss.zc, ss.tl_large, ss.tl_stale, (double)ss.conv_db_bytes/(1024.0*1024.0), ss.stale_60d, ss.brain_dirs,
+               ss.lc, ss.zc, ss.tl_large, ss.tl_stale, (double)ss.conv_bytes/(1024.0*1024.0), (double)ss.conv_db_bytes/(1024.0*1024.0), ss.stale_60d, ss.brain_dirs,
                t_cur, t_rec, t_pct, 5 + hook_ms, mcp_zombies);
         if (at_floor && (nf == 0 || sev_rank(findings[0].sev) > 1)) puts("Tuning status  : [AT PRACTICAL FLOOR]");
         printf("\nProposals (%d):\n", nf);

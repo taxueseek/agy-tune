@@ -109,23 +109,26 @@ static DedupHit check_dedup_record(const char *sess, const char *path, long s, l
     return out;
 }
 
-static long clamp_fit_end(const char *path, long start, long max_lines, long max_bytes) {
+static long clamp_fit_end(const char *path, long start, long max_lines, long max_bytes, long *fit_bytes_out) {
+    if (fit_bytes_out) *fit_bytes_out = 0;
     int fd = open(path, O_RDONLY); if (fd < 0) return 0;
-    char b[32768]; long cur = 1, total = 0, end = 0, limit = start + max_lines - 1; ssize_t r;
+    char b[32768]; long cur = 1, total = 0, end = 0, fit_b = 0, limit = start + max_lines - 1; ssize_t r;
     while ((r = read(fd, b, sizeof(b))) > 0) {
         for (ssize_t i = 0; i < r; i++) {
             if (cur < start) { if (b[i] == '\n') cur++; continue; }
-            if (cur > limit) { close(fd); return end; }
+            if (cur > limit) { close(fd); if (fit_bytes_out) *fit_bytes_out = fit_b; return end; }
             total++;
             if (b[i] == '\n') {
-                if (total <= max_bytes) end = cur; else { close(fd); return end; }
+                if (total <= max_bytes) { end = cur; fit_b = total; }
+                else { close(fd); if (fit_bytes_out) *fit_bytes_out = fit_b; return end; }
                 cur++;
-                if (cur > limit) { close(fd); return end; }
-            } else if (total > max_bytes) { close(fd); return end; }
+                if (cur > limit) { close(fd); if (fit_bytes_out) *fit_bytes_out = fit_b; return end; }
+            } else if (total > max_bytes) { close(fd); if (fit_bytes_out) *fit_bytes_out = fit_b; return end; }
         }
     }
     close(fd);
-    if (total > 0 && total <= max_bytes && cur >= start && cur <= limit) end = cur;
+    if (total > 0 && total <= max_bytes && cur >= start && cur <= limit) { end = cur; fit_b = total; }
+    if (fit_bytes_out) *fit_bytes_out = fit_b;
     return end;
 }
 
@@ -182,7 +185,7 @@ int cmd_guard(void) {
     char sbuf[65536]; size_t slen = 0; char *raw = read_stdin_all(sbuf, sizeof(sbuf), &slen);
     if (!slen) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
 
-    char tname[64] = "", path[4096] = "", sess[96] = "default", tp[4200] = "";
+    char tname[64] = "", path[4096] = "", sess[96] = "default", tp[4200] = "", adir[4200] = "";
     const char *args = NULL, *tc = jobj_get(raw, "toolCall");
     if (tc && *tc == '{') { jval_str(jobj_get(tc, "name"), tname, sizeof(tname)); args = jobj_get(tc, "args"); }
     else { jval_str(jobj_get(raw, "tool_name"), tname, sizeof(tname)); args = jobj_get(raw, "tool_input"); }
@@ -197,6 +200,7 @@ int cmd_guard(void) {
     for (char *q = sess; *q; q++) if (*q == '\t' || *q == '\n' || *q == '\r') *q = '_';
     jval_str(jobj_get(raw, "transcriptPath"), tp, sizeof(tp));
     if (!tp[0]) jval_str(jobj_get(raw, "transcript_path"), tp, sizeof(tp));
+    jval_str(jobj_get(raw, "artifactDirectoryPath"), adir, sizeof(adir));
     const char *pv = jobj_get(args, "Path"); if (!pv) pv = jobj_get(args, "path");
     if (!jval_str(pv, path, sizeof(path)) || !path[0]) { puts("{\"decision\":\"allow\"}"); if (raw != sbuf) free(raw); return 0; }
 
@@ -204,6 +208,9 @@ int cmd_guard(void) {
     bool hs = jval_long(jobj_get(args, "StartLine"), &s_l) || jval_long(jobj_get(args, "start_line"), &s_l);
     bool he = jval_long(jobj_get(args, "EndLine"), &e_l) || jval_long(jobj_get(args, "end_line"), &e_l);
     bool hb = jval_long(jobj_get(args, "ByteOffset"), &b_off) || jval_long(jobj_get(args, "byte_offset"), &b_off);
+    bool is_img_opt = jobj_get(args, "ImageOptions") != NULL;
+    bool is_media_opt = jobj_get(args, "DocumentOptions") != NULL || jobj_get(args, "SpreadsheetOptions") != NULL ||
+                        jobj_get(args, "AudioOptions") != NULL || jobj_get(args, "VideoOptions") != NULL;
     if (raw != sbuf) free(raw);
 
     struct stat st; if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { puts("{\"decision\":\"allow\"}"); return 0; }
@@ -221,10 +228,10 @@ int cmd_guard(void) {
     bool clamp = !(me && !strcasecmp(me, "deny"));
     const char *bn = base_name(path); char msg[1600];
 
-    if (has_ext(path, IMG_EXTS) && !env_truthy2("AGY_TUNE_ALLOW_LONG_IMG", "AGY_CONTEXT_GUARD_ALLOW_LONG_IMG")) {
+    if ((has_ext(path, IMG_EXTS) || is_img_opt) && !env_truthy2("AGY_TUNE_ALLOW_LONG_IMG", "AGY_CONTEXT_GUARD_ALLOW_LONG_IMG")) {
         if (!tp[0] && strcmp(sess, "default")) {
             char gdir[4096]; get_gemini_home(gdir, sizeof(gdir));
-            const char *app = get_app_data_dir(gdir);
+            const char *app = resolve_surface_dir(gdir, adir);
             snprintf(tp, sizeof(tp), "%s/%s/brain/%s/.system_generated/logs/transcript.jsonl", gdir, app, sess);
         }
         long cur_ctx = latest_transcript_ctx_tokens(tp);
@@ -235,90 +242,99 @@ int cmd_guard(void) {
             emit_deny("deny", bn, 0, 0, msg, (long)st.st_size, 0); return 0;
         }
     }
-    if (has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
+    if (is_img_opt || is_media_opt || has_ext(path, BIN_EXTS)) { puts("{\"decision\":\"allow\"}"); return 0; }
     if ((hs && s_l <= 0) || (he && e_l <= 0) || (hs && he && s_l > e_l)) {
         snprintf(msg, sizeof(msg), "context-guard: invalid range %ld-%ld for %s | next: pass 1-based StartLine<=EndLine.", s_l, e_l, bn);
         emit_deny("deny", bn, s_l, e_l, msg, 0, 0); return 0;
     }
     if (hb) { puts("{\"decision\":\"allow\"}"); return 0; }
 
-    long eff_s = hs ? s_l : 1, eff_e = e_l, cl_span = DEF_CLAMP_LINES < ml ? DEF_CLAMP_LINES : ml;
+    long eff_s = hs ? s_l : 1, eff_e = e_l;
+    long unb_clamp = DEF_CLAMP_LINES < ml ? DEF_CLAMP_LINES : ml;
     bool need_clamp = false;
-    long saved_clamp_bytes = 0, saved_clamp_lines = 0;
+    long saved_clamp_bytes = 0, saved_clamp_lines = 0, known_bytes = -1;
     const char *clamp_reason = NULL;
 
     if (!hs && !he) {
-        long fl = 0, fb = 0, cl_b = 0; scan_file_lb(path, ml, mb, cl_span, &fl, &fb, &cl_b);
-        if (fl > ml) {
-            long fe = clamp ? clamp_fit_end(path, 1, cl_span, mb) : 0;
+        long fl = 0, fb = 0, cl_b = 0; scan_file_lb(path, ml, mb, unb_clamp, &fl, &fb, &cl_b);
+        if (fl > ml || fb > mb) {
+            long fit_b = 0;
+            long fe = clamp ? clamp_fit_end(path, 1, unb_clamp, mb, &fit_b) : 0;
             if (fe >= 1) {
-                long fit_b = range_bytes_cap(path, 1, fe, 1024 * 1024);
-                eff_s = 1; eff_e = fe; need_clamp = true;
-                clamp_reason = fe < cl_span ? "clamped unbounded read to byte budget" : "clamped unbounded read";
+                eff_s = 1; eff_e = fe; need_clamp = true; known_bytes = fit_b;
+                clamp_reason = fe < unb_clamp ? "clamped unbounded read to byte budget" : "clamped unbounded read";
                 saved_clamp_bytes = (long)st.st_size > fit_b ? (long)st.st_size - fit_b : 0;
+            } else if (fl <= ml && fb > mb) {
+                snprintf(msg, sizeof(msg),
+                         "context-guard: %s is %ldB (>%ldB, dense/minified) | override: AGY_TUNE_READ_MAX_BYTES | next: use rg/jq/head -c.",
+                         bn, (long)st.st_size, mb);
+                emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
             } else {
                 snprintf(msg, sizeof(msg),
                          "context-guard: %s exceeds unbounded budget (%ldL/%ldB) | override: AGY_TUNE_READ_MAX_LINES / AGY_TUNE_READ_MAX_BYTES | next: locate with rg -n then read <=%ldL slice.",
-                         bn, ml, mb, cl_span);
+                         bn, ml, mb, unb_clamp);
                 emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
             }
-        } else if (fb > mb) {
-            snprintf(msg, sizeof(msg),
-                     "context-guard: %s is %ldB (>%ldB, dense/minified) | override: AGY_TUNE_READ_MAX_BYTES | next: use rg/jq/head -c.",
-                     bn, (long)st.st_size, mb);
-            emit_deny("deny", bn, 1, fl, msg, (long)st.st_size, 0); return 0;
         } else {
             eff_e = fl > 0 ? fl : 1;
+            known_bytes = fb;
         }
     } else if (he) {
         long sp = eff_e - eff_s + 1;
         if (sp > ml) {
+            /* Monotonic ranged clamp: clamp to ranged budget ml (400L) & mb (18 KiB), avoiding a 400->200 cliff */
             long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
-            long fe = clamp ? clamp_fit_end(path, eff_s, cl_span, mb) : 0;
+            long fit_b = 0;
+            long fe = clamp ? clamp_fit_end(path, eff_s, ml, mb, &fit_b) : 0;
             if (fe >= eff_s) {
-                long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
-                eff_e = fe; need_clamp = true;
-                clamp_reason = fe < eff_s + cl_span - 1 ? "clamped oversized span to byte budget" : "clamped oversized span";
-                saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
+                eff_e = fe; need_clamp = true; known_bytes = fit_b;
+                clamp_reason = fe < eff_s + ml - 1 ? "clamped oversized span to byte budget" : "clamped oversized span";
+                saved_clamp_bytes = req_b > fit_b ? req_b - fit_b : 0;
                 saved_clamp_lines = sp > (fe - eff_s + 1) ? sp - (fe - eff_s + 1) : 0;
             } else {
                 snprintf(msg, sizeof(msg),
                          "context-guard: span %ld-%ld (%ldL) exceeds ranged budget (%ldL/%ldB) on %s | override: AGY_TUNE_READ_MAX_LINES | next: read <=%ldL within %ldB.",
-                         eff_s, eff_e, sp, ml, mb, bn, cl_span, mb);
+                         eff_s, eff_e, sp, ml, mb, bn, ml, mb);
                 emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
             }
-        } else if (range_bytes_cap(path, eff_s, eff_e, mb) > mb) {
-            long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
-            long fe = clamp ? clamp_fit_end(path, eff_s, sp, mb) : 0;
-            if (fe >= eff_s) {
-                long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
-                eff_e = fe; need_clamp = true; clamp_reason = "clamped slice to byte budget";
-                saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
-                saved_clamp_lines = sp > (fe - eff_s + 1) ? sp - (fe - eff_s + 1) : 0;
+        } else {
+            long rb = range_bytes_cap(path, eff_s, eff_e, mb + 1);
+            if (rb > mb) {
+                long req_b = range_bytes_cap(path, eff_s, eff_e, 1024 * 1024);
+                long fit_b = 0;
+                long fe = clamp ? clamp_fit_end(path, eff_s, sp, mb, &fit_b) : 0;
+                if (fe >= eff_s) {
+                    eff_e = fe; need_clamp = true; known_bytes = fit_b;
+                    clamp_reason = "clamped slice to byte budget";
+                    saved_clamp_bytes = req_b > fit_b ? req_b - fit_b : 0;
+                    saved_clamp_lines = sp > (fe - eff_s + 1) ? sp - (fe - eff_s + 1) : 0;
+                } else {
+                    snprintf(msg, sizeof(msg),
+                             "context-guard: slice %ld-%ld of %s exceeds %ldB | override: AGY_TUNE_READ_MAX_BYTES | next: narrow range or use rg.",
+                             eff_s, eff_e, bn, mb);
+                    emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
+                }
             } else {
-                snprintf(msg, sizeof(msg),
-                         "context-guard: slice %ld-%ld of %s exceeds %ldB | override: AGY_TUNE_READ_MAX_BYTES | next: narrow range or use rg.",
-                         eff_s, eff_e, bn, mb);
-                emit_deny("deny", bn, eff_s, eff_e, msg, req_b, sp); return 0;
+                known_bytes = rb;
             }
         }
     } else {
         long req_b = range_bytes_cap(path, eff_s, 2000000000L, 1024 * 1024);
-        long fe = clamp ? clamp_fit_end(path, eff_s, cl_span, mb) : 0;
+        long fit_b = 0;
+        long fe = clamp ? clamp_fit_end(path, eff_s, unb_clamp, mb, &fit_b) : 0;
         if (fe >= eff_s) {
-            long cl_b = range_bytes_cap(path, eff_s, fe, 1024 * 1024);
-            eff_e = fe; need_clamp = true;
-            clamp_reason = fe < eff_s + cl_span - 1 ? "clamped open-ended read to byte budget" : "clamped open-ended read";
-            saved_clamp_bytes = req_b > cl_b ? req_b - cl_b : 0;
+            eff_e = fe; need_clamp = true; known_bytes = fit_b;
+            clamp_reason = fe < eff_s + unb_clamp - 1 ? "clamped open-ended read to byte budget" : "clamped open-ended read";
+            saved_clamp_bytes = req_b > fit_b ? req_b - fit_b : 0;
         } else {
             snprintf(msg, sizeof(msg),
                      "context-guard: open-ended StartLine=%ld on %s | override: AGY_TUNE_READ_MAX_BYTES | next: set EndLine within %ldL and %ldB.",
-                     eff_s, bn, cl_span, mb);
+                     eff_s, bn, unb_clamp, mb);
             emit_deny("deny", bn, eff_s, 0, msg, req_b, 0); return 0;
         }
     }
 
-    long req_bytes = range_bytes_cap(path, eff_s, eff_e, mb + 1);
+    long req_bytes = known_bytes >= 0 ? known_bytes : range_bytes_cap(path, eff_s, eff_e, mb + 1);
     if (req_bytes > mb) req_bytes = mb + 1;
     DedupHit dh = check_dedup_record(sess, path, eff_s, eff_e, (long long)st.st_mtime, (long long)st.st_size, ds);
     if (dh.mode == 1) {

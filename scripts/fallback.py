@@ -9,7 +9,13 @@ DEF_UNBOUNDED_MAX_BYTES = 12288
 DEF_RANGED_MAX_LINES = 400
 DEF_RANGED_MAX_BYTES = 18432
 DEF_CLAMP_LINES = 200
-BIN_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"}
+BIN_EXTS = {
+    ".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".heic",".heif",
+    ".pdf",".docx",".doc",".pptx",".ppt",".odt",".odp",".xlsx",".xls",".ods",
+    ".mp4",".webm",".mov",".mp3",".wav",".m4a",".aac",".ogg",".opus",".flac",
+    ".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2"
+}
+MEDIA_OPT_KEYS = ("ImageOptions","DocumentOptions","SpreadsheetOptions","AudioOptions","VideoOptions")
 CAT_RM = {"/","/*","~","~/","$HOME","${HOME}","/home","/etc","/usr","/var","/boot","/root","/System","/Applications","/Library"}
 SECRET_CMD_RE = re.compile(r"^(?:cat|head|tail|less|more|nl|bat|sed|awk|strings)\b")
 SECRET_PATH_RE = re.compile(
@@ -19,11 +25,10 @@ SECRET_PATH_RE = re.compile(
     r"|application_default_credentials\.json|\.docker/config\.json"
     r"|id_(?:ed25519|rsa)(?=[\s\"';|&]|$))", re.I)
 SAFE_ENV_RE = re.compile(r"\.env\.(?:example|sample|template|schema)\b", re.I)
+SQL_DESTRUCTIVE_RE = re.compile(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", re.I)
 ASK_RES = [
-    (re.compile(r"\bgit\b[^;&|]*\bpush\b", re.I), "cmd-guard: git push requires explicit user confirmation"),
     (re.compile(r"\bgit\b[^;&|]*\breset\s+--hard\b|\bgit\b[^;&|]*\bclean\s+-[a-zA-Z]*f"), "cmd-guard: git reset --hard or git clean -f requires confirmation"),
     (re.compile(r"\bdocker\b[^;&|]*\b(?:system\s+prune|volume\s+(?:prune|rm))\b"), "cmd-guard: docker prune/volume rm requires confirmation"),
-    (re.compile(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", re.I), "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation"),
 ]
 
 def _env2(primary: str, legacy: str | None = None) -> str:
@@ -108,7 +113,7 @@ def cmd_guard() -> int:
     tname = (tc.get("name") if tc else p.get("tool_name")) or ""
     args = (tc.get("args") if tc else p.get("tool_input")) or {}
     path = str(args.get("Path") or args.get("path") or "").strip() if isinstance(args, dict) else ""
-    if tname != "read_file" or not path or not os.path.isfile(path) or os.path.splitext(path)[1].lower() in BIN_EXTS:
+    if tname != "read_file" or not path or not os.path.isfile(path) or os.path.splitext(path)[1].lower() in BIN_EXTS or any(k in args for k in MEDIA_OPT_KEYS):
         print('{"decision":"allow"}'); return 0
     sl, el, bo = args.get("StartLine"), args.get("EndLine"), args.get("ByteOffset")
     def_ml = DEF_RANGED_MAX_LINES if el is not None else DEF_UNBOUNDED_MAX_LINES
@@ -116,34 +121,34 @@ def cmd_guard() -> int:
     ml = _eint2("AGY_TUNE_READ_MAX_LINES", "AGY_CONTEXT_GUARD_MAX_LINES", def_ml, 1)
     mb = _eint2("AGY_TUNE_READ_MAX_BYTES", "AGY_CONTEXT_GUARD_MAX_BYTES", def_mb, 1)
     clamp = (_env2("AGY_TUNE_READ_MODE", "AGY_CONTEXT_GUARD_MODE") or "clamp").lower() != "deny"
-    cl_span = min(DEF_CLAMP_LINES, ml)
+    unb_clamp = min(DEF_CLAMP_LINES, ml)
     if (sl is not None and int(sl) <= 0) or (el is not None and int(el) <= 0) or (sl is not None and el is not None and int(sl) > int(el)):
         print(json.dumps({"decision": "deny", "reason": f"context-guard: invalid range {sl}-{el} for {os.path.basename(path)}."})); return 0
     if bo is not None:
         print('{"decision":"allow"}'); return 0
     bn = os.path.basename(path)
     if sl is None and el is None:
-        lines, total, first = _scan_caps(path, ml, mb, cl_span)
-        if lines > ml:
-            fe = _fit_end(path, 1, cl_span, mb) if clamp else 0
+        lines, total, _ = _scan_caps(path, ml, mb, unb_clamp)
+        if lines > ml or total > mb:
+            fe = _fit_end(path, 1, unb_clamp, mb) if clamp else 0
             if fe >= 1:
                 print(json.dumps({"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": fe}})); return 0
-            print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} >{ml}L or >{mb}B. Next: rg -n then read a <={cl_span}L slice within {mb}B."})); return 0
-        if total > mb:
-            print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} is {total}B (>{mb}B, minified). Next: use rg/jq/head -c."})); return 0
+            if lines <= ml and total > mb:
+                print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} is {total}B (>{mb}B, dense/minified). Next: use rg/jq/head -c."})); return 0
+            print(json.dumps({"decision": "deny", "reason": f"context-guard: {bn} >{ml}L or >{mb}B. Next: rg -n then read a <={unb_clamp}L slice within {mb}B."})); return 0
         print('{"decision":"allow"}'); return 0
     s = int(sl) if sl is not None else 1
     e = int(el) if el is not None else 10**9
     if el is not None and (e - s + 1) > ml:
-        fe = _fit_end(path, s, cl_span, mb) if clamp else 0
+        fe = _fit_end(path, s, ml, mb) if clamp else 0
         if fe >= s:
             print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": fe}})); return 0
-        print(json.dumps({"decision": "deny", "reason": f"context-guard: span {s}-{e} >{ml}L or >{mb}B. Next: read <={cl_span}L and <={mb}B."})); return 0
+        print(json.dumps({"decision": "deny", "reason": f"context-guard: span {s}-{e} >{ml}L or >{mb}B. Next: read <={ml}L and <={mb}B."})); return 0
     if sl is not None and el is None:
-        fe = _fit_end(path, s, cl_span, mb) if clamp else 0
+        fe = _fit_end(path, s, unb_clamp, mb) if clamp else 0
         if fe >= s:
             print(json.dumps({"decision": "allow", "overwrite": {"StartLine": s, "EndLine": fe}})); return 0
-        print(json.dumps({"decision": "deny", "reason": f"context-guard: open-ended StartLine={s} on {bn}. Next: set EndLine within {cl_span} lines and {mb} bytes."})); return 0
+        print(json.dumps({"decision": "deny", "reason": f"context-guard: open-ended StartLine={s} on {bn}. Next: set EndLine within {unb_clamp} lines and {mb} bytes."})); return 0
     if sl is not None and el is not None:
         try:
             span = sum(len(ln) for ln in open(path, "rb").readlines()[s - 1:e])
@@ -177,6 +182,56 @@ def _has_unquoted_redirect(cmd: str) -> bool:
 def _under_root(path: str, root: str) -> bool:
     root = root.rstrip("/") or "/"
     return path == root or path.startswith(root + "/") if root != "/" else path.startswith("/")
+
+def _is_agy_scratch(path: str) -> bool:
+    if not path or ".." in Path(path).parts: return False
+    gh = Path(_env2("AGY_TUNE_HOME", "AGY_HOME") or os.environ.get("AGY_GEMINI_DIR") or (Path.home() / ".gemini")).expanduser()
+    bases = {str(gh), os.path.realpath(str(gh))}
+    for b in bases:
+        for surf in ("antigravity-cli", "antigravity", "antigravity-ide"):
+            pref = f"{b}/{surf}/brain/"
+            if path.startswith(pref):
+                rest = path[len(pref):]
+                if "/scratch" in rest:
+                    idx = rest.index("/scratch") + 8
+                    if idx == len(rest) or rest[idx] == "/":
+                        return True
+    return False
+
+def _git_subcmd(tokens: list[str]) -> tuple[int, str]:
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("-C", "-c", "--git-dir", "--work-tree"):
+            i += 2; continue
+        if t.startswith("-"):
+            i += 1; continue
+        return i, t
+    return -1, ""
+
+def _is_git_tag_readonly(tokens: list[str], sub_i: int) -> bool:
+    query = False; has_pos = False; i = sub_i + 1
+    while i < len(tokens):
+        a = tokens[i]
+        if a == "--":
+            if i + 1 < len(tokens): has_pos = True
+            break
+        if a.startswith("-") and len(a) > 1:
+            if a in ("-a","--annotate","-s","--sign","-u","--local-user","-f","--force","-d","--delete","-m","--message","-F","--file","-e","--edit") or a.startswith(("--local-user=","--message=","--file=")):
+                return False
+            if a in ("-l","--list","-v","--verify","-i","--ignore-case","--merged","--no-merged","--contains","--no-contains","--points-at","--column","--no-column","--color") or a.startswith(("-n","--sort=","--format=","--contains=","--no-contains=","--merged=","--no-merged=","--points-at=","--column=","--color=")):
+                query = True
+                if a in ("--sort","--format","--contains","--no-contains","--merged","--no-merged","--points-at") and i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                    i += 1
+            elif a in ("--sort","--format"):
+                query = True; i += 1
+            elif not a.startswith("--"):
+                if any(c in "asufdmFe" for c in a[1:]): return False
+                if any(c in "lvni" for c in a[1:]): query = True
+        else:
+            has_pos = True
+        i += 1
+    return query or not has_pos
 
 def _safe_rm_roots(cwd: str) -> list[str]:
     roots = ["/tmp", "/private/tmp", os.environ.get("TMPDIR", "").rstrip("/"), str(Path.home() / "tmp"), str(Path.home() / "scratch"), cwd.rstrip("/")]
@@ -243,21 +298,26 @@ def _check_command(cmd: str, cwd: str, depth: int = 0) -> tuple[str, str] | None
                         chk = os.path.realpath(ex) if os.path.exists(ex) else ex
                         if chk in (cwd.rstrip("/"), cwd_rp):
                             return "force_ask", f"cmd-guard: recursive rm on workspace root ({rt}) requires confirmation"
-                        if not any(_under_root(chk, r) for r in _safe_rm_roots(cwd)):
+                        if not (_is_agy_scratch(chk) or any(_under_root(chk, r) for r in _safe_rm_roots(cwd))):
                             return "force_ask", f"cmd-guard: recursive rm outside workspace/tmp ({rt}) requires confirmation"
                     elif ".." in Path(rt).parts:
                         return "force_ask", f"cmd-guard: recursive rm with parent traversal ({rt}) requires confirmation"
         if SECRET_CMD_RE.search(seg) and SECRET_PATH_RE.search(seg) and not SAFE_ENV_RE.search(seg):
             return "deny", "cmd-guard: blocked printing secret or .env file to stdout"
+        sql_exempt = b0 in ("rg", "grep", "egrep", "fgrep")
         if b0 == "git":
-            sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+            sub_i, sub = _git_subcmd(tokens)
+            if sub in ("commit", "log", "diff", "show", "grep", "status", "tag", "branch"):
+                sql_exempt = True
             if sub == "push":
                 return "force_ask", "cmd-guard: git push requires explicit user confirmation"
-            if sub == "tag" and not (len(tokens) == 2 or any(t in ("-l", "--list") for t in tokens)):
-                return "force_ask", "cmd-guard: git tag creation requires explicit user confirmation"
+            if sub == "tag" and not _is_git_tag_readonly(tokens, sub_i):
+                return "force_ask", "cmd-guard: git tag creation/deletion requires explicit user confirmation"
         for rx, rsn in ASK_RES:
             if rx.search(seg):
                 return "force_ask", rsn
+        if not sql_exempt and SQL_DESTRUCTIVE_RE.search(seg):
+            return "force_ask", "cmd-guard: destructive SQL (DROP/TRUNCATE) requires confirmation"
     return None
 
 def cmd_shell_guard() -> int:
@@ -285,6 +345,10 @@ def cmd_session_start() -> int:
     sm = _env2("AGY_TUNE_SNAPSHOT").lower()
     if sm in {"off", "0", "false"} or os.environ.get("AGY_SESSION_START_DISABLED") == "1": print("{}"); return 0
     p = _read_json_stdin()
+    cid = str(p.get("conversationId") or "")
+    rcid = str(p.get("rootConversationId") or "")
+    if sm != "force" and rcid and cid and rcid != cid:
+        print("{}"); return 0
     ws = p.get("workspacePaths") or p.get("workspace_paths")
     cwd = ws[0] if isinstance(ws, list) and ws and isinstance(ws[0], str) else (p.get("cwd") or os.getcwd())
     cwd = os.path.normpath(cwd)

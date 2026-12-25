@@ -2,11 +2,12 @@
 #include "agy_tune.h"
 
 const char *const BIN_EXTS[] = {
-    ".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".pdf",
-    ".mp4",".mov",".mp3",".wav",".m4a",".zip",".tar",".gz",".7z",
-    ".db",".sqlite",".pb",".woff",".woff2",NULL
+    ".png",".jpg",".jpeg",".gif",".webp",".bmp",".ico",".svg",".heic",".heif",
+    ".pdf",".docx",".doc",".pptx",".ppt",".odt",".odp",".xlsx",".xls",".ods",
+    ".mp4",".webm",".mov",".mp3",".wav",".m4a",".aac",".ogg",".opus",".flac",
+    ".zip",".tar",".gz",".7z",".db",".sqlite",".pb",".woff",".woff2",NULL
 };
-const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",NULL};
+const char *const IMG_EXTS[] = {".png",".jpg",".jpeg",".webp",".gif",".bmp",".heic",".heif",NULL};
 const char *const SKIP_DIRS[] = {
     ".git",".hg",".svn","node_modules","dist","build","__pycache__",".venv","venv",
     ".next",".nuxt","target",".cache","coverage",".trash",".pytest_cache",".mypy_cache",".ruff_cache",NULL
@@ -130,6 +131,14 @@ void get_gemini_home(char *out, size_t cap) {
     snprintf(out, cap, "%s/.gemini", hm ? hm : "");
 }
 
+const char *detect_surface_from_path(const char *path) {
+    if (!path || !*path) return NULL;
+    if (strstr(path, "/antigravity-cli/") || strstr(path, "\\antigravity-cli\\")) return "antigravity-cli";
+    if (strstr(path, "/antigravity-ide/") || strstr(path, "\\antigravity-ide\\")) return "antigravity-ide";
+    if (strstr(path, "/antigravity/") || strstr(path, "\\antigravity\\")) return "antigravity";
+    return NULL;
+}
+
 const char *get_app_data_dir(const char *gh) {
     const char *app = env_str2("AGY_TUNE_APP_DATA_DIR", "AGY_APP_DATA_DIR");
     if (app && *app) return app;
@@ -141,6 +150,13 @@ const char *get_app_data_dir(const char *gh) {
         if (stat(p2, &st) == 0 && S_ISDIR(st.st_mode)) return "antigravity";
     }
     return "antigravity-cli";
+}
+
+const char *resolve_surface_dir(const char *gh, const char *hint_path) {
+    const char *app = env_str2("AGY_TUNE_APP_DATA_DIR", "AGY_APP_DATA_DIR");
+    if (app && *app) return app;
+    const char *det = detect_surface_from_path(hint_path);
+    return det ? det : get_app_data_dir(gh);
 }
 
 void get_state_dir(char *out, size_t cap, bool create) {

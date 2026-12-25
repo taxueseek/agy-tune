@@ -1,4 +1,4 @@
-/* agy-tune v1.5.1 shared internal header — unified native C99 engine */
+/* agy-tune v1.6.0 shared internal header — unified native C99 engine */
 #ifndef AGY_TUNE_H
 #define AGY_TUNE_H
 
@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define AGY_TUNE_VERSION "1.5.1"
+#define AGY_TUNE_VERSION "1.6.0"
 
 /* Tiered read_file budgets (first-principles: avoid splitting targeted reads into extra ~6-8s TTFT turns) */
 #define DEF_UNBOUNDED_MAX_LINES 300
@@ -34,7 +34,7 @@
 #define MAX_CACHE_ENTRIES 128
 #define MAX_RESTORE_ENTRIES 64
 #define SNAP_MAX_BYTES 1024
-#define AUDIT_CACHE_MAGIC 0x41475933u
+#define AUDIT_CACHE_MAGIC 0x41475934u
 #define DEDUP_BIN_MAGIC 0x41474433u
 #define RESTORE_BIN_MAGIC 0x41475231u
 
@@ -58,7 +58,9 @@ const char *ci_find(const char *hay, const char *ndl);
 const char *base_name(const char *p);
 void join_path(char *o, size_t c, const char *a, const char *b);
 void get_gemini_home(char *out, size_t cap);
+const char *detect_surface_from_path(const char *path);
 const char *get_app_data_dir(const char *gh);
+const char *resolve_surface_dir(const char *gh, const char *hint_path);
 void get_state_dir(char *out, size_t cap, bool create);
 bool auto_compact_enabled(const char *sd);
 bool agy_fast_is_enabled(const char *gh);

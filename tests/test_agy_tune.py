@@ -733,5 +733,110 @@ class NativeDiagnosticsTests(unittest.TestCase):
             self.assertEqual(ll["cache_drops_gap"], 1)
             self.assertEqual(ll["cache_drops_other"], 0)
 
+    def test_v164_multiline_byte_clamp_ranged_budget_and_multimodal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); sdir = root / "state"
+            env = {"AGY_TUNE_DATA_DIR": str(sdir), "AGY_TUNE_DEDUP_SEC": "0"}
+            # 1. Normal 217-line UTF-8 Markdown (>12 KiB, <=300L): MUST clamp to byte-fit lines, NOT false-deny as minified
+            cjk_md = root / "SKILL.md"
+            cjk_md.write_text("".join(f"第{i:03d}行：这是一段正常的中文技能说明文档内容，用于验证字节预算截断。\n" for i in range(1, 218)), encoding="utf-8")
+            for lbl, cmd in [("c-binary", [str(BIN), "guard"]), ("fallback", [sys.executable, str(FALLBACK), "guard"])]:
+                with self.subTest(case="multiline_byte_clamp", impl=lbl):
+                    r = call_json(cmd, json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(cjk_md)}}}), env)
+                    self.assertEqual(r["decision"], "allow", msg=f"{lbl}: {r}")
+                    self.assertIn("overwrite", r, msg=f"{lbl}: {r}")
+                    self.assertEqual(r["overwrite"]["StartLine"], 1)
+                    self.assertGreater(r["overwrite"]["EndLine"], 50)
+                    self.assertLess(r["overwrite"]["EndLine"], 217)
+                # Truly single-line minified file (>12 KiB on line 1) MUST still deny
+                with self.subTest(case="minified_deny", impl=lbl):
+                    mn = root / "min.json"; mn.write_text('{"x":"' + "a" * 20000 + '"}')
+                    r = call_json(cmd, json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(mn)}}}), env)
+                    self.assertEqual(r["decision"], "deny", msg=f"{lbl}: {r}")
+                # 2. Oversized ranged read (1-450 on 500-line short file): clamp to ranged budget 400 (NOT 200 cliff)
+                with self.subTest(case="ranged_clamp_400", impl=lbl):
+                    big = root / "big.py"; big.write_text("".join(f"x={i}\n" for i in range(1, 501)))
+                    r = call_json(cmd, json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(big), "StartLine": 1, "EndLine": 450}}}), env)
+                    self.assertEqual(r["decision"], "allow", msg=f"{lbl}: {r}")
+                    self.assertEqual(r.get("overwrite"), {"StartLine": 1, "EndLine": 400}, msg=f"{lbl}: {r}")
+                # 3. Antigravity 1.6.4 multimodal/document files (.docx, .xlsx, .heic, DocumentOptions): MUST allow without StartLine/EndLine overwrite
+                with self.subTest(case="multimodal_docx", impl=lbl):
+                    docx = root / "report.docx"; docx.write_bytes(b"PK\x03\x04" + b"a\n" * 400)
+                    r = call_json(cmd, json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(docx), "DocumentOptions": {"StartPage": 1}}}}), env)
+                    self.assertEqual(r["decision"], "allow", msg=f"{lbl}: {r}")
+                    self.assertNotIn("overwrite", r, msg=f"{lbl}: {r}")
+                with self.subTest(case="multimodal_xlsx_no_opts", impl=lbl):
+                    xlsx = root / "sheet.xlsx"; xlsx.write_bytes(b"PK\x03\x04" + b"b\n" * 400)
+                    r = call_json(cmd, json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(xlsx)}}}), env)
+                    self.assertEqual(r["decision"], "allow", msg=f"{lbl}: {r}")
+                    self.assertNotIn("overwrite", r, msg=f"{lbl}: {r}")
+
+            # 4. .heic image respects >=120k long-context image hard guard
+            heic = root / "photo.heic"; heic.write_bytes(b"\x00\x00\x00\x18ftypheic" + b"0" * 512)
+            tp_big = root / "big.jsonl"
+            tp_big.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 30000, "cache_read_tokens": 100000}) + "\n")
+            r_heic = call_json([str(BIN), "guard"], json.dumps({"conversationId": "h1", "transcriptPath": str(tp_big), "toolCall": {"name": "read_file", "args": {"Path": str(heic)}}}), env)
+            self.assertEqual(r_heic["decision"], "deny")
+            self.assertIn("subagent", r_heic["reason"].lower())
+
+    def test_v164_cmd_guard_git_tag_sql_and_dual_surface_scratch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); ws = root / "ws"; gh = root / ".gemini"; sdir = root / "state"
+            ws.mkdir(); (gh / "antigravity-cli").mkdir(parents=True); (gh / "antigravity").mkdir(parents=True)
+            env = {"AGY_TUNE_DATA_DIR": str(sdir), "AGY_TUNE_HOME": str(gh)}
+            app_scratch = gh / "antigravity/brain/desk-99/scratch/tmp1"
+            cli_scratch = gh / "antigravity-cli/brain/cli-99/scratch/tmp1"
+            cases = [
+                ("git tag --sort=-v:refname | head -n 5", "allow"),
+                ("git tag --contains HEAD", "allow"),
+                ("git tag -v v1.0.0", "allow"),
+                ("git tag -d v1.0.0", "force_ask"),
+                ("git tag -a v1.6.0 -m 'rel'", "force_ask"),
+                ("git -C /tmp/repo push origin main", "force_ask"),
+                ('rg -n "DROP TABLE" src/', "allow"),
+                ('git commit -m "fix: drop table parser"', "allow"),
+                ("sqlite3 app.db 'DROP TABLE users;'", "force_ask"),
+                (f"rm -rf {app_scratch}", "allow"),
+                (f"rm -rf {cli_scratch}", "allow"),
+            ]
+            for lbl, cmd in [("c-binary", [str(BIN), "cmd-guard"]), ("fallback", [sys.executable, str(FALLBACK), "cmd-guard"])]:
+                for cl, exp in cases:
+                    with self.subTest(impl=lbl, cl=cl):
+                        p = json.dumps({"cwd": str(ws), "toolCall": {"name": "run_command", "args": {"CommandLine": cl}}})
+                        r = call_json(cmd, p, env)
+                        self.assertEqual(r["decision"], exp, msg=f"{lbl} ({cl}): {r}")
+
+    def test_v164_subagent_session_start_yield_and_storage_conversations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); ws = root / "ws"; gh = root / ".gemini"; ah = root / ".agents"; sdir = root / "state"
+            ws.mkdir()
+            (ws / "Makefile").write_text("build:\n\techo ok\n")
+            # Subagent (rootConversationId != conversationId) MUST auto-yield {} unless AGY_TUNE_SNAPSHOT=force
+            sub_payload = json.dumps({"conversationId": "sub-1", "rootConversationId": "root-1", "workspacePaths": [str(ws)]})
+            main_payload = json.dumps({"conversationId": "root-1", "rootConversationId": "root-1", "workspacePaths": [str(ws)]})
+            env = {"AGY_TUNE_HOME": str(gh), "AGY_AGENTS_HOME": str(ah), "AGY_TUNE_DATA_DIR": str(sdir)}
+            for cmd in ([str(BIN), "session-start"], [sys.executable, str(FALLBACK), "session-start"]):
+                self.assertEqual(call_json(cmd, sub_payload, env), {})
+                self.assertIn("injectSteps", call_json(cmd, main_payload, env))
+            self.assertIn("injectSteps", call_json([str(BIN), "session-start"], sub_payload, {**env, "AGY_TUNE_SNAPSHOT": "force"}))
+
+            # Doctor --storage reports conversations_bytes & workspace .agents/hooks.json
+            cdir = gh / "antigravity-cli/conversations"; cdir.mkdir(parents=True)
+            (cdir / "c1.pb").write_bytes(b"P" * (2 * 1024 * 1024))
+            (gh / "antigravity/conversations").mkdir(parents=True)
+            (gh / "antigravity/conversations/a1.pb").write_bytes(b"A" * (1024 * 1024))
+            st_cli = call_json([str(BIN), "doctor", "--storage", "--json"], env_extra=env)
+            self.assertEqual(st_cli["conversations_bytes"], 2 * 1024 * 1024)
+            st_app = call_json([str(BIN), "doctor", "--storage", "--surface", "app", "--json"], env_extra=env)
+            self.assertEqual(st_app["app_dir"], "antigravity")
+            self.assertEqual(st_app["conversations_bytes"], 1024 * 1024)
+            st_all = call_json([str(BIN), "doctor", "--storage", "--surface", "all", "--json"], env_extra=env)
+            self.assertEqual(len(st_all["surfaces"]), 2)
+            # Workspace .agents/hooks.json wildcard detection
+            (ws / ".agents").mkdir(parents=True)
+            (ws / ".agents/hooks.json").write_text(json.dumps({"ws-wild": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "printf '{}'"}]}]}}))
+            doc = call_json([str(BIN), "doctor", "--workspace", str(ws), "--json"], env_extra=env)
+            self.assertTrue(any("ws-wild:PostToolUse" in f["message"] for f in doc["findings"]))
+
 if __name__ == "__main__":
     unittest.main()

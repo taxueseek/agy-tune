@@ -238,13 +238,19 @@ agy-tune/
 │   ├── cli.js                   # Zero-dependency npm/npx installer & thin dispatcher
 │   ├── pre-commit               # Fast deterministic verification gate (<1 s)
 │   └── smoke.sh                 # Restricted-PATH (/usr/bin:/bin) end-to-end smoke test
-├── tests/test_agy_tune.py       # 27 native + fallback + protojson contract unit tests
+├── tests/test_agy_tune.py       # 30 native + fallback + CLI 1.6.4/App dual-surface unit tests
 └── docs/ARCHITECTURE.md         # First-principles cost & latency model
 ```
 
 ---
 
 ## Changelog
+
+### v1.6.0
+- **First-Principles `read_file` Accuracy & CLI 1.6.4 Multimodal Safety**: Unbounded multi-line UTF-8 files (`<=300L`, `>12 KiB`) now clamp smoothly to byte-fit lines instead of false-denying as "dense/minified" (eliminating 10/11 real production retry denies); oversized ranged reads clamp monotonically to `400L / 18 KiB` instead of dropping to `200L` (`+9.0%` faster via single-pass byte fitting); Antigravity CLI 1.6.4 multimodal options (`DocumentOptions`/`SpreadsheetOptions`/`AudioOptions`/`VideoOptions`/`ImageOptions`) and non-text formats (`.docx`/`.xlsx`/`.pptx`/`.heic`/`.webm`/etc.) never get `StartLine`/`EndLine` overwrites (`.heic`/`.heif` honored by the `>=120k` image guard).
+- **Subagent `SessionStart` Auto-Yield**: Detects `rootConversationId != conversationId` on Antigravity CLI 1.6+ and App 2.42+ and emits `{}` (`-99.8%` bytes, `+24.1%` faster), stopping redundant top-level workspace snapshots from multiplying across subagents and `/swarm` workers (`AGY_TUNE_SNAPSHOT=force` to override).
+- **Dual-Surface CLI + App Adaptation & `cmd-guard` Precision**: Derives active surface (`antigravity-cli`, `antigravity`, `antigravity-ide`) from `transcriptPath`/`artifactDirectoryPath`, recognizes `brain/*/scratch` across all three surfaces, allows read-only `git tag` queries (`--sort`, `--contains`, `-v`, etc.), and exempts read-only text/git search (`rg`/`grep`/`git commit`) from SQL `DROP`/`TRUNCATE` false prompts.
+- **Multi-Surface Storage Visibility & Aligned Diagnostics**: `doctor --storage --surface cli|app|ide|all` now audits `conversations/` and `conversations_precompact/` with CLI 1.6.4 `agy conversations compact|clean` hints, scans workspace `.agents/hooks.json`, updates CLI 1.6+ `disabled: true` MCP messaging, and aligns `audit` over-budget thresholds to `300L`/`400L` (`+8 B` binary delta).
 
 ### v1.5.1
 - **Tiered `read_file` Budget (First-Principles)**: Separates unbounded blind reads (`300L / 12 KiB`, auto-clamp `<=200L`) from explicit ranged reads (`400L / 18 KiB`) so targeted slices are not split into extra `~6–8 s` TTFT turns.

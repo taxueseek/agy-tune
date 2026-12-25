@@ -211,6 +211,12 @@ npx -y agy-tune ledger show
 
 ## 更新日志
 
+### v1.6.0
+- **第一性原理 `read_file` 止损与 Antigravity CLI 1.6.4 多模态适配**：无行号多行 UTF-8 文本（`<=300L` 且 `>12 KiB`）改为按字节预算平滑裁剪，彻底消除「dense/minified」误拦（实测消除 10/11 真实运行拒读重试）；超长定向切片按 `400L / 18 KiB` 单调裁剪、移除 `400→200` 断崖并合并单遍扫描（耗时 `-9.0%`）；完整识别 CLI 1.6.4 多模态参数与非文本格式（`.docx`/`.xlsx`/`.pptx`/`.heic`/`.webm` 等），绝不向非文本注入 `StartLine`/`EndLine`（`.heic`/`.heif` 纳入 `>=120k` 长上下文读图拦截）。
+- **子代理 `SessionStart` 自动退让**：识别 CLI 1.6+ 与 App 2.42+ 的 `rootConversationId != conversationId`，在子代理与 `/swarm` 工作节点默认返回 `{}`（注入字节 `-99.8%`、延迟 `-24.1%`，可用 `AGY_TUNE_SNAPSHOT=force` 强制开启）。
+- **CLI + App 双端适配与 `cmd-guard` 零误报增强**：从 `transcriptPath`/`artifactDirectoryPath` 动态识别运行端（`antigravity-cli`/`antigravity`/`antigravity-ide`），三端 `brain/*/scratch` 均自动放行；精准放行 `git tag --sort`/`--contains`/`-v` 等只读查询；将 SQL `DROP`/`TRUNCATE` 拦截下沉至分段检查，避免 `rg`/`grep`/`git commit` 误报。
+- **多端存储透视与诊断对齐**：`doctor --storage --surface cli|app|ide|all` 新增 `conversations/` 与 `conversations_precompact/` 统计及 CLI 1.6.4 原生 `agy conversations compact|clean` 建议；补充扫描工作区 `.agents/hooks.json`；修正 CLI 1.6+ `disabled: true` MCP 提示口径；`audit` 超标口径对齐 `300L`/`400L` 分层预算（二进制仅增加 `+8 B`）。
+
 ### v1.5.1
 - **分层 `read_file` 预算（第一性原理止损）**：区分无行号盲读（`300L / 12 KiB`，自动裁剪至 `<=200L`）与显式行号定向读（`400L / 18 KiB`），避免强拆出额外 `~6–8 s` TTFT 往返。
 - **模块化 C99 内核与奥卡姆瘦身**：将 2,868 行单体拆分为 `src/` 下 8 个自明 C99 模块，仍编译为单个 `~166 KB` 零依赖二进制；移除冗余 `run.py`、`bin/context-guard` 与 `ssd_audit.py`（非 C 脚本精简 45%）。

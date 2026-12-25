@@ -1,4 +1,4 @@
-# AGY Tune Architecture (v1.5.1)
+# AGY Tune Architecture (v1.6.0)
 
 ## 1. First-Principles Cost & Latency Model
 
@@ -8,10 +8,10 @@ Total Token Cost = Turns * StaticPrefix + Sum(UncachedToolOutputs) + CompactionP
 ```
 
 On macOS arm64, Antigravity executes command hooks via `/bin/sh -c` (~2.0 ms) plus Mach-O binary startup (~1.5–2.2 ms), setting a ~3.5–4.2 ms physical floor per active hook. Built-in `read_file` is Tier-1 local allowlisted (~7 ms, 46 KB / 800 lines, 0 cloud review). Therefore:
-1. **Tiered read budgets protect context without adding extra TTFT turns**: Unbounded reads clamp at `300L / 12 KiB`, while explicit ranged reads (`StartLine`/`EndLine`) allow up to `400L / 18 KiB` so targeted reads are not split into extra ~6–8s round-trips.
-2. **Rich zero-fork startup context with explicit coexistence**: `SessionStart` reads `.git/HEAD`, `.git/logs/HEAD` (last 3 commits), and `Makefile` targets in pure C (~2.5 ms, UTF-8 safe truncation), and auto-yields when `agy-fast` is enabled to eliminate duplicate snapshots.
-3. **MECE modular single-binary C99 core**: `src/` splits Guard, Session, Doctor, Audit, and Ledger into self-evident files compiled into one ~160 KB `bin/agy-tune` binary with zero runtime dependencies.
-4. **Dual-ledger observability**: `audit` reports both the Token Ledger and the Latency/Turn Attribution Ledger (single-tool turn ratio, consecutive same-tool turns, read-only shell share, solo UI turns, cache drop causes); `doctor` natively audits prefix bloat, `agy-fast` coexistence, stale disabled MCP caches, Skill ROI, and Antigravity storage (`--storage`, `--clean-safe`).
+1. **Monotonic byte-fit tiered read budgets & multimodal safety**: Unbounded reads clamp smoothly to byte-fit lines within `200L / 12 KiB` (only denying truly single-line minified blobs where line 1 alone exceeds the byte cap), while explicit ranged reads (`StartLine`/`EndLine`) allow `400L / 18 KiB` and clamp monotonically to `400L / 18 KiB` without a `400→200` cliff. Antigravity CLI 1.6.4 multimodal options (`DocumentOptions`/`SpreadsheetOptions`/`AudioOptions`/`VideoOptions`/`ImageOptions`) and non-text formats (`.docx`/`.xlsx`/`.pptx`/`.heic`/`.webm`/etc.) never receive `StartLine`/`EndLine` overwrites.
+2. **Rich zero-fork startup context with subagent & `agy-fast` auto-yield**: `SessionStart` reads `.git/HEAD`, `.git/logs/HEAD` (last 3 commits), and `Makefile` targets in pure C (~2.6 ms, UTF-8 safe truncation), and auto-yields `{}` both in subagents/swarm workers (`rootConversationId != conversationId`) and when `agy-fast` is enabled.
+3. **MECE modular single-binary C99 core & dual-surface runtime detection**: `src/` splits Guard, Session, Doctor, Audit, and Ledger into 8 self-evident modules compiled into one ~166 KB `bin/agy-tune` binary with zero runtime dependencies. Runtime hooks derive active surface (`antigravity-cli`, `antigravity`, `antigravity-ide`) from `transcriptPath`/`artifactDirectoryPath`, and `cmd-guard` recognizes scratch paths across all three surfaces.
+4. **Dual-ledger observability & multi-surface storage hygiene**: `audit` reports both the Token Ledger (aligned to `300L`/`400L` tiered budgets) and the Latency/Turn Attribution Ledger; `doctor` audits prefix bloat, workspace `.agents/hooks.json`, `agy-fast` coexistence, CLI 1.6+ disabled MCPs, Skill ROI, and multi-surface storage (`--storage --surface cli|app|ide|all`, including `conversations/` with `agy conversations compact|clean` hints).
 
 ## 2. Modular C99 Core (`src/` -> `bin/agy-tune`) + Minimal Python Support
 

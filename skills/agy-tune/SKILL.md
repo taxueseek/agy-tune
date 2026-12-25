@@ -13,7 +13,7 @@ Use bundled `scripts/run.sh` beside this file (`<RUN>`; zero-Python native C ent
 ## Quick Commands
 - One-shot baseline: `sh <RUN> check --workspace "$PWD" --since 7d --agent`
 - Guard control: `sh <RUN> status|pause|resume [--json|--agent]`
-- Doctor extras: `sh <RUN> doctor --workspace "$PWD" --storage|--skill-roi|--clean-safe [--json]`
+- Doctor extras: `sh <RUN> doctor --workspace "$PWD" --storage [--surface cli|app|ide|all]|--skill-roi|--clean-safe [--json]`
 - Ledger / bench / compact: `sh <RUN> ledger show|add` | `bench guard|agy` | `compact --dry-run|--enable|--disable`
 
 ## Workflow
